@@ -50,7 +50,14 @@ func platformAvailable() bool {
 	return err == nil && !st.IsDir()
 }
 
+func hasUnsafeControl(s string) bool {
+	return strings.ContainsAny(s, "\r\n\x00")
+}
+
 func platformSetPassword(account, password string) bool {
+	if hasUnsafeControl(Service) || hasUnsafeControl(account) {
+		return false
+	}
 	// Pass the secret over stdin via `security -i` with hex `-X` so the
 	// plaintext password never appears in process argv (`ps aux`) and arbitrary
 	// UTF-8 / quote characters are stored verbatim.
@@ -64,6 +71,9 @@ func platformSetPassword(account, password string) bool {
 }
 
 func platformGetPassword(account string) string {
+	if hasUnsafeControl(Service) || hasUnsafeControl(account) {
+		return ""
+	}
 	// Use `-g` rather than `-w`: `security -w` emits unprefixed hex for any
 	// non-ASCII password (e.g. Chinese characters), making it impossible to
 	// distinguish from an ASCII hex password. `-g` explicitly prefixes hex
@@ -81,6 +91,9 @@ func platformGetPassword(account string) string {
 }
 
 func platformDeletePassword(account string) {
+	if hasUnsafeControl(Service) || hasUnsafeControl(account) {
+		return
+	}
 	// Keychain ACL prompts can block `security`; a failed delete must not
 	// break the caller.
 	_, _, _ = runSecurity([]string{
@@ -91,7 +104,7 @@ func platformDeletePassword(account string) {
 }
 
 func quoteSecurityArg(s string) string {
-	escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s)
+	escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\r", "", "\n", "", "\x00", "").Replace(s)
 	return `"` + escaped + `"`
 }
 

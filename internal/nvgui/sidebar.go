@@ -128,18 +128,23 @@ func (a *App) deviceSection(c *ui.Context, t *ui.Theme) {
 			if m.Item(allLabel).Chosen() {
 				a.target = allDevices
 				a.selectedDev = -1
+				a.saveSettings()
 			}
 			m.Separator()
 			for i := range a.devices {
 				d := a.devices[i]
 				name := deviceName(d, i)
 				label := fmt.Sprintf("%s  ·  %s", name, d.IP)
+				if h := a.lastHealth[d.IP]; h != "" {
+					label += "  [" + h + "]"
+				}
 				if a.target == name {
 					label = "✓ " + label
 				}
 				if m.Item(label).Chosen() {
 					a.selectedDev = i
 					a.target = name
+					a.saveSettings()
 				}
 			}
 		})
@@ -185,15 +190,56 @@ func (a *App) settingsBar(c *ui.Context, t *ui.Theme) {
 	ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 		ui.Button(c.Key("settings-toggle"), a.settingsButtonLabel()).FontSize(11).Grow(1).
 			Tooltip("打开扫描设置").OnClick(func() { a.settingsOpen = true })
-		ui.Toggle(c.Key("quick-deep"), &a.opt.DeepAVCheck, "深度抽检").FontSize(11).Shrink(0).
-			Tooltip("快速切换短时 RTSP 音视频抽检").
-			OnChange(func() {
-				if !a.opt.DeepAVCheck {
-					a.opt.AVSave = false
-				}
-				a.saveProfile()
-			})
 	})
+	mode := 0
+	if a.opt.DeepAVCheck {
+		mode = 1
+	}
+	parts := ui.SegmentedBase(c.Key("quick-deep"), &mode, 2)
+	trackBg := t.Border.Alpha(0.35)
+	if t.Dark {
+		trackBg = t.Background.Alpha(0.6)
+	}
+	parts.Track.
+		Label("巡检模式").
+		Tooltip("快速巡检：查在线/录像计划/落盘；深度巡检：增加短时 RTSP 音视频抽检").
+		FillWidth().Row().Padding(3).Gap(2).Radius(8).
+		Background(trackBg).Border(1, t.Border).
+		Children(func() {
+			labels := [2]string{"快速巡检", "深度巡检"}
+			for i, label := range labels {
+				active := mode == i
+				seg := parts.Segment(i).Grow(1).Basis(0).Height(26).Center().Radius(6).Label(label)
+				if active {
+					borderColor := t.Border.Alpha(0.6)
+					if i == 1 {
+						borderColor = t.Accent.Alpha(0.45)
+					}
+					seg.Background(t.Background).
+						Border(1, borderColor).
+						Shadow(0, 1, 2, 0, ui.RGBA(0, 0, 0, 0.08))
+				}
+				seg.Children(func() {
+					txt := ui.Text(c, label).FontSize(11)
+					if active {
+						if i == 1 {
+							txt.Bold().TextColor(t.Accent)
+						} else {
+							txt.Bold().TextColor(t.Text)
+						}
+					} else {
+						txt.TextColor(t.TextMuted)
+					}
+				})
+			}
+		})
+	if parts.Track.Changed() {
+		a.opt.DeepAVCheck = mode == 1
+		if !a.opt.DeepAVCheck {
+			a.opt.AVSave = false
+		}
+		a.saveProfile()
+	}
 	if a.opt.DeepAVCheck && !a.ffmpegAvailable() {
 		ui.Text(c, "ffmpeg 缺失，深度抽检将自动降级").FontSize(9).TextColor(t.Warning)
 	}

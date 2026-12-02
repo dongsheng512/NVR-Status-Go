@@ -67,6 +67,12 @@ func (a *App) resultHeader(c *ui.Context, t *ui.Theme) {
 					if fw := strings.TrimSpace(a.report.Info["固件版本"]); fw != "" {
 						parts = append(parts, "固件 "+fw)
 					}
+					if up := strings.TrimSpace(a.report.SysStatus["运行时长"]); up != "" {
+						parts = append(parts, "运行 "+up)
+					}
+					if mem := strings.TrimSpace(a.report.SysStatus["内存使用率"]); mem != "" {
+						parts = append(parts, "内存 "+mem)
+					}
 					sub = strings.Join(parts, " · ")
 				}
 				if len(a.reports) > 1 {
@@ -159,16 +165,47 @@ func (a *App) emptyState(c *ui.Context, t *ui.Theme) {
 
 func (a *App) warnSection(c *ui.Context, t *ui.Theme) {
 	warns := a.report.Health.Warnings
-	if len(warns) == 0 {
+	alarms := a.report.Alarms
+	total := len(warns) + len(alarms)
+	if total == 0 {
 		return
 	}
-	box := ui.Column(c).Padding(10).Gap(4).Radius(8).Background(t.Warning.Alpha(0.12))
+	type notice struct {
+		text  string
+		color ui.Color
+	}
+	items := make([]notice, 0, total)
+	for _, al := range alarms {
+		desc := strings.TrimSpace(strings.Join(nonEmpty(al.Type, al.Disk, al.Description), " · "))
+		if desc == "" {
+			desc = "设备活动报警"
+		}
+		items = append(items, notice{text: "[报警] " + desc, color: t.Danger})
+	}
+	for _, w := range warns {
+		items = append(items, notice{text: w, color: t.Warning})
+	}
+
+	bg := t.Warning.Alpha(0.12)
+	titleColor := t.Warning
+	title := fmt.Sprintf("预警 %d 条", len(warns))
+	if len(alarms) > 0 {
+		bg = t.Danger.Alpha(0.10)
+		titleColor = t.Danger
+		if len(warns) > 0 {
+			title = fmt.Sprintf("活动报警 %d 条 · 预警 %d 条", len(alarms), len(warns))
+		} else {
+			title = fmt.Sprintf("活动报警 %d 条", len(alarms))
+		}
+	}
+
+	box := ui.Column(c).Padding(10).Gap(4).Radius(8).Background(bg)
 	box.Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, fmt.Sprintf("预警 %d 条", len(warns))).FontSize(12).Bold().TextColor(t.Warning)
+			ui.Text(c, title).FontSize(12).Bold().TextColor(titleColor)
 			ui.Spacer(c)
-			if len(warns) > 2 {
-				toggleLabel := fmt.Sprintf("展开全部 (%d)", len(warns))
+			if len(items) > 2 {
+				toggleLabel := fmt.Sprintf("展开全部 (%d)", len(items))
 				if a.warnExpanded {
 					toggleLabel = "收起"
 				}
@@ -177,22 +214,32 @@ func (a *App) warnSection(c *ui.Context, t *ui.Theme) {
 				}
 			}
 		})
-		shown := warns
+		shown := items
 		if !a.warnExpanded && len(shown) > 2 {
 			shown = shown[:2]
 		}
 		spans := make([]ui.Span, 0, len(shown)*2)
-		for i, w := range shown {
+		for i, it := range shown {
 			if i > 0 {
 				spans = append(spans, ui.Span{Text: "\n"})
 			}
-			spans = append(spans, ui.Span{Text: "• " + w, Color: t.Warning})
+			spans = append(spans, ui.Span{Text: "• " + it.text, Color: it.color})
 		}
 		ui.RichText(c, spans...).FontSize(11)
-		if !a.warnExpanded && len(warns) > 2 {
-			ui.Text(c, fmt.Sprintf("…另有 %d 条", len(warns)-2)).FontSize(10).TextColor(t.TextMuted)
+		if !a.warnExpanded && len(items) > 2 {
+			ui.Text(c, fmt.Sprintf("…另有 %d 条", len(items)-2)).FontSize(10).TextColor(t.TextMuted)
 		}
 	})
+}
+
+func nonEmpty(parts ...string) []string {
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (a *App) diffSection(c *ui.Context, t *ui.Theme) {
@@ -300,7 +347,12 @@ func (a *App) channelTable(c *ui.Context, t *ui.Theme) {
 		ui.Text(c, title).FontSize(12).Bold()
 		ui.Spacer(c)
 		ui.TextInput(c.Key("channel-filter"), &a.channelFilter).Placeholder("筛选通道/名称…").FontSize(11).Width(140).Height(28)
-		ui.Toggle(c.Key("only-problem"), &a.onlyProblem, "仅异常").FontSize(11).Height(28)
+		probBtn := ui.Toggle(c.Key("only-problem"), &a.onlyProblem, "仅异常").FontSize(11).Height(28)
+		if a.onlyProblem {
+			probBtn.Background(t.Warning.Alpha(0.22)).TextColor(t.Warning).Border(1, t.Warning)
+		} else {
+			probBtn.Border(1, t.Border)
+		}
 		ui.Button(c.Key("single"), "单路抽检").FontSize(11).Height(28).
 			Disabled(a.selectedRow < 0 || a.scanning || a.singleCheck).
 			Tooltip("对选中的通道执行音视频抽检").
@@ -323,17 +375,17 @@ func (a *App) channelTable(c *ui.Context, t *ui.Theme) {
 	}
 	cols := []ui.TableColumn{
 		{Title: "通道", ID: "channel", Width: 50, Align: ui.End, Sortable: true},
-		{Title: "名称", ID: "name", Width: 132},
-		{Title: "在线", ID: "online", Width: 52, Align: ui.Center},
+		{Title: "名称", ID: "name", Width: 132, Sortable: true},
+		{Title: "在线", ID: "online", Width: 52, Align: ui.Center, Sortable: true},
 		{Title: "模式", ID: "mode", Width: 76},
 		{Title: "音频", ID: "audio", Width: 52, Align: ui.Center},
-		{Title: "录像", ID: "recording", Width: 52, Align: ui.Center},
-		{Title: "落盘", ID: "disk", Width: 52, Align: ui.Center},
+		{Title: "录像", ID: "recording", Width: 52, Align: ui.Center, Sortable: true},
+		{Title: "落盘", ID: "disk", Width: 52, Align: ui.Center, Sortable: true},
 	}
 	if a.report.DeepAVCheck {
 		cols = append(cols,
-			ui.TableColumn{Title: "视频", ID: "video", Width: 48, Align: ui.Center},
-			ui.TableColumn{Title: "音频抽检", ID: "audio_probe", Width: 72, Align: ui.Center},
+			ui.TableColumn{Title: "视频", ID: "video", Width: 48, Align: ui.Center, Sortable: true},
+			ui.TableColumn{Title: "音频抽检", ID: "audio_probe", Width: 72, Align: ui.Center, Sortable: true},
 		)
 	}
 	cols = append(cols, ui.TableColumn{Title: "详情", ID: "detail", Width: 220})
@@ -379,10 +431,14 @@ func (a *App) channelTable(c *ui.Context, t *ui.Theme) {
 		if m.Item("复制通道信息").Chosen() {
 			if a.selectedRow >= 0 && a.selectedRow < len(a.report.Records) {
 				c.Services().WriteClipboard(copyLine(a.report.Records[a.selectedRow]))
+				c.Toast("已复制通道信息")
 			}
 		}
 		m.Separator()
-		if m.Item("单路抽检").Chosen() {
+		singleItem := m.Item("单路抽检")
+		if a.selectedRow < 0 || a.scanning || a.singleCheck {
+			singleItem.Disabled(true)
+		} else if singleItem.Chosen() {
 			a.runSingleCheck()
 		}
 	})
@@ -404,22 +460,47 @@ func (a *App) visibleRecords() []model.Record {
 	}
 	if sortOrder := a.table.Sort; sortOrder != nil {
 		sort.SliceStable(out, func(i, j int) bool {
-			var less bool
+			if sortOrder.Descending {
+				i, j = j, i
+			}
 			switch sortOrder.Column {
 			case "channel":
-				less = channelNum(out[i].Channel) < channelNum(out[j].Channel)
+				return channelNum(out[i].Channel) < channelNum(out[j].Channel)
 			case "name":
-				less = out[i].Name < out[j].Name
+				return out[i].Name < out[j].Name
+			case "online":
+				return onlineLabel(out[i].Online) < onlineLabel(out[j].Online)
+			case "recording":
+				return statusRank(out[i].RecordingOK) < statusRank(out[j].RecordingOK)
+			case "disk":
+				return statusRank(out[i].DiskStatus) < statusRank(out[j].DiskStatus)
+			case "video":
+				return statusRank(out[i].VideoProbe) < statusRank(out[j].VideoProbe)
+			case "audio_probe":
+				return statusRank(out[i].AudioProbe) < statusRank(out[j].AudioProbe)
 			default:
-				less = out[i].Channel < out[j].Channel
+				return out[i].Channel < out[j].Channel
 			}
-			if sortOrder.Descending {
-				return !less
-			}
-			return less
 		})
 	}
 	return out
+}
+
+func statusRank(s string) int {
+	switch s {
+	case model.StatusBad, "严重", "离线":
+		return 0
+	case model.StatusWarn:
+		return 1
+	case model.StatusUnknown, "":
+		return 2
+	case model.StatusSkip:
+		return 3
+	case model.StatusOK, "良好", "在线":
+		return 4
+	default:
+		return 5
+	}
 }
 
 func (a *App) syncTableSelection(records []model.Record) {
@@ -519,7 +600,11 @@ func (a *App) drivesSection(c *ui.Context, t *ui.Theme) {
 			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, d.Name).FontSize(11).Bold().Width(72).SingleLine()
 				ui.Text(c, d.Type).FontSize(10).TextColor(t.TextMuted).Width(52).SingleLine()
-				ui.Text(c, d.CapacityTB+" TB").FontSize(10).TextColor(t.TextMuted).Width(64).SingleLine()
+				capText := "—"
+				if strings.TrimSpace(d.CapacityTB) != "" {
+					capText = d.CapacityTB + " TB"
+				}
+				ui.Text(c, capText).FontSize(10).TextColor(t.TextMuted).Width(64).SingleLine()
 				if pct, ok := util.ParsePercent(d.Usage); ok {
 					ui.Progress(c, clampFloat(pct/100.0, 0, 1)).Width(120)
 				}
@@ -532,9 +617,8 @@ func (a *App) drivesSection(c *ui.Context, t *ui.Theme) {
 }
 
 func usageTone(usage string) string {
-	var pct float64
-	_, err := fmt.Sscanf(strings.TrimSuffix(usage, "%"), "%f", &pct)
-	if err != nil {
+	pct, ok := util.ParsePercent(usage)
+	if !ok {
 		return "未知"
 	}
 	if pct >= 95 {
@@ -605,16 +689,24 @@ func (a *App) detailModal(c *ui.Context, t *ui.Theme) {
 					detailRow(c, t, "音量", fmt.Sprintf("%.1f dB", *r.MeanVolumeDB), t.Text)
 				}
 				if r.SavePath != "" {
-					detailRow(c, t, "保存路径", r.SavePath, t.TextMuted)
+					ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "保存路径").FontSize(11).TextColor(t.TextMuted).Width(92)
+						ui.Text(c, r.SavePath).FontSize(11).TextColor(t.TextMuted).Grow(1).SingleLine()
+						ui.Button(c.Key("detail-open-save"), "打开目录").FontSize(10).Shrink(0).OnClick(func() {
+							c.Services().OpenURL(fileURL(filepath.Dir(r.SavePath)))
+						})
+					})
 				}
 			})
 			ui.Row(c).Gap(8).Children(func() {
 				ui.Spacer(c)
 				ui.Button(c.Key("detail-close"), "关闭").MinWidth(80).OnClick(func() { a.detailOpen = false })
-				ui.PrimaryButton(c.Key("detail-single"), "单路抽检").MinWidth(90).OnClick(func() {
-					a.detailOpen = false
-					a.runSingleCheck()
-				})
+				ui.PrimaryButton(c.Key("detail-single"), "单路抽检").MinWidth(90).
+					Disabled(a.scanning || a.singleCheck).
+					OnClick(func() {
+						a.detailOpen = false
+						a.runSingleCheck()
+					})
 			})
 		})
 	})

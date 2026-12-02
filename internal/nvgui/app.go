@@ -375,6 +375,7 @@ func (a *App) applyProfile(name string) {
 			*a.deviceList.Selected = -1
 		}
 	}
+	a.scanSeq++
 	a.report = nil
 	a.reports = nil
 	a.diff = nil
@@ -413,14 +414,14 @@ func (a *App) rebuildTargets() {
 
 func (a *App) targetDevices() []model.Device {
 	if a.target == "" || a.target == allDevices {
-		return a.devices
+		return append([]model.Device(nil), a.devices...)
+	}
+	if a.selectedDev >= 0 && a.selectedDev < len(a.devices) &&
+		deviceName(a.devices[a.selectedDev], a.selectedDev) == a.target {
+		return []model.Device{a.devices[a.selectedDev]}
 	}
 	for i, d := range a.devices {
-		name := d.Name
-		if name == "" {
-			name = fmt.Sprintf("设备%d", i+1)
-		}
-		if name == a.target {
+		if deviceName(d, i) == a.target {
 			return []model.Device{d}
 		}
 	}
@@ -489,10 +490,7 @@ func (a *App) startScan() {
 					a.cancelScan = nil
 					a.currentNVR = nil
 					a.logf(fmt.Sprintf("巡检异常终止: %v", r), "error")
-					if a.scanDone != nil {
-						close(a.scanDone)
-						a.scanDone = nil
-					}
+					a.closeScanDone()
 				})
 			}
 		}()
@@ -530,7 +528,23 @@ func (a *App) startScan() {
 			})
 			return
 		}
-		reps := a.runner.QueueWith(devices, opts, progress, nil, onNVR)
+		seq := a.scanSeq
+		onDevice := func(rep model.Report) {
+			a.post(func() {
+				if seq != a.scanSeq {
+					return
+				}
+				if a.lastHealth == nil {
+					a.lastHealth = map[string]string{}
+				}
+				if rep.Error != "" {
+					a.lastHealth[rep.IP] = "失败"
+				} else if rep.Health.Status != "" {
+					a.lastHealth[rep.IP] = rep.Health.Status
+				}
+			})
+		}
+		reps := a.runner.QueueWith(devices, opts, progress, onDevice, onNVR)
 		cancelled := ctx.Err() != nil
 		a.post(func() {
 			if cancelled {
@@ -539,12 +553,38 @@ func (a *App) startScan() {
 			}
 			a.reports = reps
 			if len(a.reports) > 0 {
-				a.finishScan(&a.reports[len(a.reports)-1])
+				idx := pickInitialReportIndex(a.reports)
+				a.finishScan(&a.reports[idx])
 			} else {
 				a.finishScan(nil)
 			}
 		})
 	}()
+}
+
+func pickInitialReportIndex(reps []model.Report) int {
+	for i, r := range reps {
+		if r.Error != "" || r.Health.Status == "严重" || r.Health.Status == "故障" || r.Health.Status == "异常" {
+			return i
+		}
+	}
+	for i, r := range reps {
+		if r.Health.Status == model.StatusWarn {
+			return i
+		}
+	}
+	return 0
+}
+
+func (a *App) closeScanDone() {
+	if a.scanDone == nil {
+		return
+	}
+	select {
+	case <-a.scanDone:
+	default:
+		close(a.scanDone)
+	}
 }
 
 // finishScanCancelled resets scan state without overwriting the previously
@@ -555,10 +595,7 @@ func (a *App) finishScanCancelled() {
 	a.currentNVR = nil
 	a.progressLabel = "巡检已取消"
 	a.logf("巡检已取消", "warn")
-	if a.scanDone != nil {
-		close(a.scanDone)
-		a.scanDone = nil
-	}
+	a.closeScanDone()
 }
 
 // Shutdown persists UI settings and cancels any active scan so child processes
@@ -575,14 +612,11 @@ func (a *App) finishScan(rep *model.Report) {
 	a.progress = 1
 	if rep == nil {
 		a.progressLabel = "巡检结束"
-		if a.scanDone != nil {
-			close(a.scanDone)
-			a.scanDone = nil
-		}
+		a.closeScanDone()
 		return
 	}
 	a.report = rep
-	a.resultDevice = rep.DeviceName
+	a.resultDevice = reportChoiceLabel(*rep, a.reports)
 	a.selectedRow = -1
 	if len(rep.Records) > 0 {
 		a.selectedRow = 0
@@ -617,7 +651,6 @@ func (a *App) finishScan(rep *model.Report) {
 	a.diff = nil
 	if len(toDiff) > 0 {
 		seq := a.scanSeq
-		deviceIP := rep.IP
 		go func() {
 			diffs := make(map[string]*history.Diff, len(toDiff))
 			for _, r := range toDiff {
@@ -633,16 +666,15 @@ func (a *App) finishScan(rep *model.Report) {
 					return // a newer scan already published its own diffs
 				}
 				a.diffs = diffs
-				a.diff = a.diffs[deviceIP]
+				if a.report != nil {
+					a.diff = a.diffs[a.report.IP]
+				}
 			})
 		}()
 	}
 	a.recordLastHealth()
 	a.saveSettings()
-	if a.scanDone != nil {
-		close(a.scanDone)
-		a.scanDone = nil
-	}
+	a.closeScanDone()
 }
 
 // ScanDone is closed when the current scan finishes (tests use it to wait).

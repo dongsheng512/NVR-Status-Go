@@ -39,6 +39,7 @@ type SearchResult struct {
 	PlaybackURI string
 	SegStart    *time.Time
 	SegEnd      *time.Time
+	Err         error
 }
 
 // Service owns recording-plan and CMSearch logic.
@@ -157,10 +158,7 @@ func SaveAudio(tr *xmlnode.Node) *bool {
 func (s *Service) RecordingStatus() ([]model.Record, error) {
 	text, err := s.F.Get("/ContentMgmt/record/tracks")
 	if err != nil {
-		if errors.Is(err, util.ErrCancelled) {
-			return nil, err
-		}
-		return []model.Record{}, nil
+		return nil, err
 	}
 	if strings.TrimSpace(text) == "" {
 		return []model.Record{}, nil
@@ -284,11 +282,20 @@ func (s *Service) RecordingStatus() ([]model.Record, error) {
 						mu.Unlock()
 						return
 					}
-					results[j.idx] = s.SearchTrackRecent(records[j.idx].TrackID)
+					res := s.SearchTrackRecent(records[j.idx].TrackID)
+					if errors.Is(res.Err, util.ErrCancelled) {
+						mu.Lock()
+						cancelErr = util.ErrCancelled
+						mu.Unlock()
+						return
+					}
+					results[j.idx] = res
 				}
 			}()
 		}
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			defer close(jobs)
 			var cancelCh <-chan struct{}
 			if s.F != nil && s.F.Context() != nil {
@@ -319,6 +326,9 @@ func (s *Service) RecordingStatus() ([]model.Record, error) {
 		wg.Wait()
 		if cancelErr != nil {
 			return nil, cancelErr
+		}
+		if err := s.CheckCancel(); err != nil {
+			return nil, err
 		}
 		for _, i := range toSearch {
 			res := results[i]
@@ -400,6 +410,10 @@ func (s *Service) SearchTrackRecent(trackID string) SearchResult {
 
 	matches, codeErr := s.cmsearchCollect(trackID, start, end)
 	if codeErr != nil {
+		if errors.Is(codeErr, util.ErrCancelled) {
+			empty.Err = util.ErrCancelled
+			return empty
+		}
 		empty.Detail = "检索失败"
 		return empty
 	}
@@ -411,7 +425,11 @@ func (s *Service) SearchTrackRecent(trackID string) SearchResult {
 
 	covers, latest, uri, segS, segE := pickMatches(matches, now, devLoc, lagGrace)
 	if !covers && s.LookbackMinutes > 90 {
-		recent, _ := s.cmsearchCollect(trackID, now.Add(-90*time.Minute), end)
+		recent, recentErr := s.cmsearchCollect(trackID, now.Add(-90*time.Minute), end)
+		if errors.Is(recentErr, util.ErrCancelled) {
+			empty.Err = util.ErrCancelled
+			return empty
+		}
 		if len(recent) > 0 {
 			seen := map[string]bool{}
 			for _, m := range matches {
@@ -753,7 +771,10 @@ func (s *Service) PickRetryClipTimes(seconds int, avoidS, avoidE time.Time) (tim
 func (s *Service) SearchTrackInRange(trackID string, start, end time.Time) SearchResult {
 	qStart := start.Add(-5 * time.Minute)
 	qEnd := end.Add(5 * time.Minute)
-	matches, _ := s.cmsearchCollect(trackID, qStart, qEnd)
+	matches, err := s.cmsearchCollect(trackID, qStart, qEnd)
+	if errors.Is(err, util.ErrCancelled) {
+		return SearchResult{Err: util.ErrCancelled}
+	}
 	if len(matches) == 0 {
 		return SearchResult{Detail: "繁忙时段无录像片段"}
 	}

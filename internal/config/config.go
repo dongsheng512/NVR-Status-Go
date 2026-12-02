@@ -127,7 +127,11 @@ func (s *Store) Load() error {
 		s.backupCorrupt()
 		s.Data = defaultStore()
 		s.tryMigrateLegacy()
-		s.lastLoadErr = s.saveLocked()
+		if saveErr := s.saveLocked(); saveErr != nil {
+			s.lastLoadErr = fmt.Errorf("配置文件已损坏（已备份），且重置默认配置失败: %v（原错误: %w）", saveErr, err)
+		} else {
+			s.lastLoadErr = fmt.Errorf("配置文件已损坏，已备份并重置为默认配置: %w", err)
+		}
 		return s.lastLoadErr
 	}
 	s.Data = parsed
@@ -286,12 +290,24 @@ func (s *Store) resolveDevicesLocked(name string) ([]model.Device, error) {
 	return devices, nil
 }
 
+func validateDevices(devices []model.Device) error {
+	for i, d := range devices {
+		if strings.ContainsAny(d.IP, "\r\n\x00") || strings.ContainsAny(d.Name, "\r\n\x00") || strings.ContainsAny(d.Username, "\r\n\x00") {
+			return fmt.Errorf("第 %d 台设备的名称/地址/用户名包含非法控制字符", i+1)
+		}
+	}
+	return nil
+}
+
 // UpdateProfile replaces a profile, moving plaintext passwords into the OS
 // credential store when possible. Removed devices have their credentials
 // purged.
 func (s *Store) UpdateProfile(name string, p *model.Profile) error {
 	if p == nil {
 		return errors.New("profile 不能为空")
+	}
+	if err := validateDevices(p.Devices); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -478,6 +494,9 @@ func (s *Store) ImportProfile(path, name string) (string, error) {
 		}
 		// Python treats an empty list as "use the empty-device default".
 		if len(devices) > 0 {
+			if err := validateDevices(devices); err != nil {
+				return "", err
+			}
 			prof.Devices = devices
 		}
 	}

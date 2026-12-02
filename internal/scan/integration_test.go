@@ -144,3 +144,60 @@ func TestQueueConcurrentPreservesOrder(t *testing.T) {
 		t.Fatalf("errors: %q / %q", reports[0].Error, reports[1].Error)
 	}
 }
+
+func TestMidScanFailureDoesNotReportGood(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ISAPI/System/deviceInfo" {
+			fmt.Fprint(w, `<DeviceInfo><deviceName>NVR-Fail</deviceName><model>DS</model></DeviceInfo>`)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	dev := serverDevice(t, srv)
+	dev.Name = "NVR-Fail"
+	r := NewRunner(Options{Quiet: true, Tools: noTools})
+	opt := model.DefaultScanOptions()
+	opt.NoSearch = true
+	rep := r.Run(dev, opt, "NVR-Fail", nil)
+	if rep.Error == "" && rep.Health.Status == "良好" {
+		t.Fatalf("mid-scan failure should not report 良好: %+v", rep)
+	}
+}
+
+func TestQueueProgressMonotonicAndSerialized(t *testing.T) {
+	s1 := fakeNVR(t)
+	defer s1.Close()
+	s2 := fakeNVR(t)
+	defer s2.Close()
+	s3 := fakeNVR(t)
+	defer s3.Close()
+
+	d1 := serverDevice(t, s1)
+	d1.Name = "NVR-1"
+	d2 := serverDevice(t, s2)
+	d2.Name = "NVR-2"
+	d3 := serverDevice(t, s3)
+	d3.Name = "NVR-3"
+	devs := []model.Device{d1, d2, d3}
+	r := NewRunner(Options{Quiet: true, Tools: noTools})
+	opt := model.DefaultScanOptions()
+	opt.NoSearch = true
+	opt.DeviceWorkers = 3
+
+	// Deliberately unsynchronized state: -race catches any concurrent callback.
+	prev := -1.0
+	seenDevices := 0
+	r.Queue(devs, opt, func(p model.Progress) {
+		if p.Overall < prev {
+			t.Errorf("progress regressed: %.4f < %.4f", p.Overall, prev)
+		}
+		prev = p.Overall
+	}, func(rep model.Report) {
+		seenDevices++
+	})
+	if seenDevices != 3 {
+		t.Fatalf("seenDevices = %d, want 3", seenDevices)
+	}
+}

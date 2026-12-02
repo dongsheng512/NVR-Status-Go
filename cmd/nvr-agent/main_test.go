@@ -264,4 +264,33 @@ func TestResolveToken(t *testing.T) {
 	if _, err := resolveToken(io.Discard, "bad", ""); err == nil {
 		t.Fatal("无效监听地址应报错")
 	}
+	if _, err := resolveToken(io.Discard, "0.0.0.0:9101", "   "); err == nil {
+		t.Fatal("纯空白访问令牌应报错而不是绕过鉴权")
+	}
+}
+
+func TestWebhookRefusesRedirectAndLinkLocal(t *testing.T) {
+	redirectHit := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	status, err := postWebhookCtx(context.Background(), redirector.URL, monitor.Snapshot{})
+	if err == nil || status != http.StatusTemporaryRedirect {
+		t.Fatalf("redirect should fail with 307, got status=%d err=%v", status, err)
+	}
+	if redirectHit {
+		t.Fatal("webhook followed HTTP redirect")
+	}
+
+	if err := validateWebhookURL("http://169.254.169.254/latest/meta-data/"); err == nil {
+		t.Fatal("link-local metadata URL should be rejected")
+	}
 }

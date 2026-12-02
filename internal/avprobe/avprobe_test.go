@@ -1300,3 +1300,32 @@ func TestRewriteRTSPTimesPreservesLeadingQueryMark(t *testing.T) {
 		t.Fatalf("size= should be stripped: %s", got)
 	}
 }
+
+func TestRTSPCaseInsensitiveAndMaskEdgeCases(t *testing.T) {
+	svc := &Service{Username: "admin", Password: "pw"}
+	upper := "RTSP://192.0.2.10:80/Streaming/tracks/101?starttime=20260910T060000Z&endtime=20260910T063000Z"
+	if got := svc.injectRTSPAuth(upper); !strings.HasPrefix(got, "rtsp://admin:pw@192.0.2.10:80/") {
+		t.Fatalf("injectRTSPAuth(uppercase) = %q", got)
+	}
+	if swapped, ok := swapRTSPPort(upper, 554); !ok || !strings.HasPrefix(swapped, "rtsp://192.0.2.10:554/") {
+		t.Fatalf("swapRTSPPort(uppercase) = (%q, %v)", swapped, ok)
+	}
+	if cands := svc.buildShortRTSPCandidates(upper, nil, nil, 6, nil, nil); len(cands) == 0 {
+		t.Fatal("buildShortRTSPCandidates returned empty for uppercase RTSP://")
+	}
+
+	cases := []struct {
+		in     string
+		secret string
+	}{
+		{"err rtsp://admin:@192.0.2.10/tracks/101", "admin:"},
+		{"err rtsp://user%20name%3Asecret123@192.0.2.10/tracks/101", "secret123"},
+		{"err rtsp://user%20name%3A@192.0.2.10/tracks/101", "user%20name"},
+	}
+	for _, tc := range cases {
+		got := maskCredentials(tc.in)
+		if strings.Contains(got, tc.secret) {
+			t.Fatalf("maskCredentials(%q) leaked %q -> %q", tc.in, tc.secret, got)
+		}
+	}
+}

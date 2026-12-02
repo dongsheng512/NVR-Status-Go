@@ -25,7 +25,7 @@ import (
 	"nvrstatus/internal/util"
 )
 
-const version = "3.0.4"
+const version = "3.0.5"
 
 func main() {
 	os.Exit(run(os.Args[1:]))

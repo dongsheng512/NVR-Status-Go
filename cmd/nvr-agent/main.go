@@ -95,6 +95,13 @@ func run(argv []string) int {
 		return 2
 	}
 
+	if a.webhook != "" {
+		if err := validateWebhookURL(a.webhook); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
+
 	devices, name, profileOpts, err := loadConfig(a.configPath, a.profile)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "读取配置失败:", err)
@@ -271,6 +278,11 @@ func resolveToken(out io.Writer, listen, token string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	raw := token
+	token = strings.TrimSpace(token)
+	if raw != "" && token == "" {
+		return "", errors.New("访问令牌不能为空白字符")
+	}
 	if token != "" || loop {
 		return token, nil
 	}
@@ -411,13 +423,70 @@ func webhookPayload(snap monitor.Snapshot) ([]byte, error) {
 // Overridable in tests.
 var webhookBackoff = []time.Duration{time.Second, 2 * time.Second}
 
+func validateWebhookURL(rawURL string) error {
+	u, err := neturl.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("Webhook URL 无效: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("Webhook URL 必须是 http(s) 地址: %s", rawURL)
+	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil && isBlockedWebhookIP(ip) {
+		return fmt.Errorf("Webhook URL 不允许指向链路本地或元数据地址: %s", rawURL)
+	}
+	return nil
+}
+
+func isBlockedWebhookIP(ip net.IP) bool {
+	return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+func newWebhookClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			for _, ipAddr := range ips {
+				if isBlockedWebhookIP(ipAddr.IP) {
+					return nil, fmt.Errorf("Webhook 目标解析到受限地址 %s", ipAddr.IP)
+				}
+			}
+			var lastErr error
+			for _, ipAddr := range ips {
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, fmt.Errorf("无法解析 Webhook 主机 %s", host)
+		},
+	}
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 func postWebhook(url string, snap monitor.Snapshot) (int, error) {
 	return postWebhookCtx(context.Background(), url, snap)
 }
 
 func postWebhookCtx(ctx context.Context, url string, snap monitor.Snapshot) (int, error) {
-	client := &http.Client{Timeout: 10 * time.Second}
-	return postWebhookWithContext(ctx, client, url, snap, webhookBackoff)
+	return postWebhookWithContext(ctx, newWebhookClient(), url, snap, webhookBackoff)
 }
 
 // postWebhookWith POSTs the payload, retrying on transport errors and on
@@ -431,12 +500,8 @@ func postWebhookWithContext(ctx context.Context, client *http.Client, url string
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	u, err := neturl.Parse(url)
-	if err != nil {
-		return 0, fmt.Errorf("Webhook URL 无效: %w", err)
-	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return 0, fmt.Errorf("Webhook URL 必须是 http(s) 地址: %s", url)
+	if err := validateWebhookURL(url); err != nil {
+		return 0, err
 	}
 	body, err := webhookPayload(snap)
 	if err != nil {
@@ -460,8 +525,11 @@ func postWebhookWithContext(ctx context.Context, client *http.Client, url string
 		status, err := postOnce(ctx, client, url, body)
 		lastStatus, lastErr = status, err
 		if err == nil {
-			if status < 400 {
+			if status < 300 {
 				return status, nil
+			}
+			if status < 400 {
+				return status, fmt.Errorf("Webhook 拒绝跟随重定向 HTTP %d", status)
 			}
 			if status < 500 && status != http.StatusTooManyRequests {
 				// The receiver rejected the payload itself; retrying would just

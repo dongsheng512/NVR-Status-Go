@@ -501,21 +501,26 @@ func (a *App) deviceFormModal(c *ui.Context, t *ui.Theme) {
 			ui.Text(c, title).FontSize(15).Bold()
 			ui.Form(c, func() {
 				ui.Field(c, "名称", func() {
-					ui.TextInput(c.Key("dev-name"), &a.draftName).Placeholder("例如 NVR-A")
+					ui.TextInput(c.Key("dev-name"), &a.draftName).Placeholder("例如 NVR-A").OnSubmit(a.commitDeviceForm)
 				})
 				ui.Field(c, "IP 地址", func() {
-					ui.TextInput(c.Key("dev-ip"), &a.draftIP).Placeholder("192.168.1.64").AutoFocus()
+					ui.TextInput(c.Key("dev-ip"), &a.draftIP).Placeholder("192.168.1.64 或域名").AutoFocus().OnSubmit(a.commitDeviceForm)
 				})
 				ui.Field(c, "端口", func() {
-					ui.TextInput(c.Key("dev-port"), &a.draftPort).Placeholder("80")
+					ui.TextInput(c.Key("dev-port"), &a.draftPort).Placeholder("80").OnSubmit(a.commitDeviceForm)
 				})
 				ui.Field(c, "用户名", func() {
-					ui.TextInput(c.Key("dev-user"), &a.draftUser).Placeholder("admin")
+					ui.TextInput(c.Key("dev-user"), &a.draftUser).Placeholder("admin").OnSubmit(a.commitDeviceForm)
 				})
 				ui.Field(c, "密码", func() {
-					ui.TextInput(c.Key("dev-pass"), &a.draftPass).Password()
+					ui.TextInput(c.Key("dev-pass"), &a.draftPass).Password().OnSubmit(a.commitDeviceForm)
 				})
-				ui.Toggle(c.Key("dev-ssl"), &a.draftSSL, "使用 HTTPS")
+				sslBtn := ui.Toggle(c.Key("dev-ssl"), &a.draftSSL, "使用 HTTPS")
+				if a.draftSSL {
+					sslBtn.Background(t.Accent).TextColor(t.AccentText).Border(1, t.Accent)
+				} else {
+					sslBtn.Border(1, t.Border)
+				}
 			})
 			if a.deviceErr != "" {
 				ui.Text(c, a.deviceErr).FontSize(11).TextColor(t.Danger)
@@ -532,14 +537,42 @@ func (a *App) deviceFormModal(c *ui.Context, t *ui.Theme) {
 	}
 }
 
+func isValidHost(host string) bool {
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	host = strings.TrimSuffix(host, ".")
+	if host == "" {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (a *App) commitDeviceForm() {
 	ip := strings.TrimSpace(a.draftIP)
 	if ip == "" {
 		a.deviceErr = "IP 地址不能为空"
 		return
 	}
-	if net.ParseIP(ip) == nil {
-		a.deviceErr = "IP 地址格式不正确"
+	if !isValidHost(ip) {
+		a.deviceErr = "IP 或域名格式不正确"
 		return
 	}
 	port, err := strconv.Atoi(strings.TrimSpace(a.draftPort))
@@ -559,15 +592,36 @@ func (a *App) commitDeviceForm() {
 		Password: a.draftPass,
 		SSL:      a.draftSSL,
 	}
-	if a.editingDevice >= 0 && a.editingDevice < len(a.devices) {
+	if strings.ContainsAny(d.Name, "\r\n\x00") || strings.ContainsAny(d.Username, "\r\n\x00") {
+		a.deviceErr = "设备名称或用户名包含非法控制字符"
+		return
+	}
+	editing := a.editingDevice >= 0 && a.editingDevice < len(a.devices)
+	targetIdx := len(a.devices)
+	if editing {
+		targetIdx = a.editingDevice
+	}
+	wantName := deviceName(d, targetIdx)
+	for i, existing := range a.devices {
+		if editing && i == a.editingDevice {
+			continue
+		}
+		if deviceName(existing, i) == wantName {
+			a.deviceErr = "已存在同名设备，请使用不同的设备名称"
+			return
+		}
+	}
+	if editing {
 		a.devices[a.editingDevice] = d
+		a.selectedDev = a.editingDevice
 	} else {
 		a.devices = append(a.devices, d)
 		a.selectedDev = len(a.devices) - 1
 	}
+	a.deviceErr = ""
 	a.deviceForm = false
-	a.rebuildTargets()
 	a.target = deviceName(d, a.selectedDev)
+	a.rebuildTargets()
 	if a.deviceList.Selected != nil {
 		*a.deviceList.Selected = a.selectedDev
 	}
@@ -714,9 +768,10 @@ func (a *App) loadHistory(i int) {
 		a.logf("读取历史报告失败", "error")
 		return
 	}
+	a.scanSeq++
 	a.report = rep
 	a.reports = []model.Report{*rep}
-	a.resultDevice = rep.DeviceName
+	a.resultDevice = reportChoiceLabel(*rep, a.reports)
 	a.diff = nil
 	a.diffs = map[string]*history.Diff{}
 	a.selectedRow = -1

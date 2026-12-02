@@ -284,6 +284,21 @@ func (n *NVR) Run(progress func(model.Progress)) model.Report {
 	}
 	emit("汇总健康状态…", "health", 0.99)
 	summary := health.Summarize(cameras, records, drives, overwrite, n.Opt.DeepAVCheck)
+	raiseWarn := func(msg string) {
+		if summary.Status == "良好" || summary.Status == "" {
+			summary.Status = model.StatusWarn
+		}
+		summary.Warnings = append(summary.Warnings, msg)
+	}
+	if camErr != nil {
+		raiseWarn("摄像头列表获取失败: " + camErr.Error())
+	}
+	if drvErr != nil {
+		raiseWarn("硬盘状态获取失败: " + drvErr.Error())
+	}
+	if len(cameras) == 0 && len(records) == 0 && len(drives) == 0 && camErr == nil && drvErr == nil {
+		raiseWarn("未获取到任何摄像头、录像或硬盘信息，请检查设备权限或接口兼容性")
+	}
 	alarms, alarmErr := n.Client.Alarms()
 	if errors.Is(alarmErr, util.ErrCancelled) || n.Client.Context().Err() != nil {
 		return errorReport(n, name, "巡检已取消")
@@ -365,17 +380,27 @@ func (r *Runner) queueConcurrent(devices []model.Device, opt model.ScanOptions, 
 	results := make([]model.Report, total)
 	partial := make([]float64, total)
 	var mu sync.Mutex
+	var cbMu sync.Mutex
+	maxOverall := 0.0
 	emit := func(p model.Progress) {
 		if progress == nil {
 			return
 		}
+		cbMu.Lock()
+		defer cbMu.Unlock()
 		mu.Lock()
 		sum := 0.0
 		for _, v := range partial {
 			sum += v
 		}
 		mu.Unlock()
-		p.Overall = sum / float64(total)
+		overall := sum / float64(total)
+		if overall < maxOverall {
+			overall = maxOverall
+		} else {
+			maxOverall = overall
+		}
+		p.Overall = overall
 		progress(p)
 	}
 
@@ -430,7 +455,11 @@ func (r *Runner) queueConcurrent(devices []model.Device, opt model.ScanOptions, 
 					results[i] = rep
 					mu.Unlock()
 					if onDevice != nil {
-						onDevice(rep)
+						func() {
+							cbMu.Lock()
+							defer cbMu.Unlock()
+							onDevice(rep)
+						}()
 					}
 					emit(model.Progress{Message: fmt.Sprintf("完成 [%d/%d] %s", i+1, total, name), Phase: "done"})
 				}()

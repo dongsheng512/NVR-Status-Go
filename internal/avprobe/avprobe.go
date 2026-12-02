@@ -262,8 +262,8 @@ func numericChannel(raw string) (int, bool) {
 // credential masking / RTSP candidate construction
 
 var (
-	credPlainRe = regexp.MustCompile(`(://)([^@/\s:]+):([^@/\s]+)@`)
-	credEncRe   = regexp.MustCompile(`(?i)(://)([^@/\s%]+)%3A([^@/\s]+)@`)
+	credPlainRe = regexp.MustCompile(`(://)([^@/\s:]+):([^@/\s]*)@`)
+	credEncRe   = regexp.MustCompile(`(?i)(://)([^@/\s]+)%3A([^@/\s]*)@`)
 
 	startTimeRe = regexp.MustCompile(`(?i)starttime=\d{8}T\d{6}Z`)
 	endTimeRe   = regexp.MustCompile(`(?i)endtime=\d{8}T\d{6}Z`)
@@ -272,6 +272,10 @@ var (
 
 	rtspRangeRe = regexp.MustCompile(`(?i)starttime=(\d{8}T\d{6}Z).*endtime=(\d{8}T\d{6}Z)`)
 )
+
+func hasRTSPScheme(uri string) bool {
+	return len(uri) >= len("rtsp://") && strings.EqualFold(uri[:len("rtsp://")], "rtsp://")
+}
 
 // maskCredentials removes rtsp user:pass from error text before it can reach a
 // report or history file. Both plain and URL-encoded password forms are masked.
@@ -291,7 +295,7 @@ func escapeUserInfo(value string) string {
 // injectRTSPAuth injects user:pass into an rtsp:// URI, replacing any existing
 // userinfo.
 func (s *Service) injectRTSPAuth(uri string) string {
-	if !strings.HasPrefix(uri, "rtsp://") {
+	if !hasRTSPScheme(uri) {
 		return uri
 	}
 	rest := uri[len("rtsp://"):]
@@ -310,7 +314,7 @@ func (s *Service) injectRTSPAuth(uri string) string {
 // when the URI has no explicit port or already uses the requested one (the
 // default RTSP port is 554, so an explicit variant is unnecessary).
 func swapRTSPPort(uri string, port int) (string, bool) {
-	if !strings.HasPrefix(uri, "rtsp://") {
+	if !hasRTSPScheme(uri) {
 		return "", false
 	}
 	rest := uri[len("rtsp://"):]
@@ -522,7 +526,7 @@ func sortCandidates(in []candidate) []candidate {
 // Every candidate gets an `@554` port variant when the URI carries an explicit
 // non-554 port.
 func (s *Service) buildShortRTSPCandidates(playbackURI string, segStart, segEnd *time.Time, seconds int, clipStart, clipEnd *time.Time) []candidate {
-	if !strings.HasPrefix(playbackURI, "rtsp://") {
+	if !hasRTSPScheme(playbackURI) {
 		return nil
 	}
 	now := s.now().UTC()
@@ -806,6 +810,7 @@ func (s *Service) runCommand(args []string, timeout time.Duration) (*commandResu
 	stdout := newTailBuffer(maxCommandOutputBytes)
 	stderr := newTailBuffer(maxCommandOutputBytes)
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	configureProcGroup(cmd)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.WaitDelay = 1 * time.Second
@@ -1452,6 +1457,9 @@ func (s *Service) probeChannelAt(rec *model.Record, clipS, clipE time.Time, samp
 		return nil, err
 	}
 	found := s.Rec.SearchTrackInRange(rec.TrackID, clipS, clipE)
+	if errors.Is(found.Err, util.ErrCancelled) {
+		return nil, util.ErrCancelled
+	}
 	uri := found.PlaybackURI
 	if uri == "" {
 		uri = rec.PlaybackURI

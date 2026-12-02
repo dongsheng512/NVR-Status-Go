@@ -149,3 +149,27 @@ func containsSequence(haystack, needle []string) bool {
 	}
 	return false
 }
+
+func TestDarwinRejectsControlCharsInAccount(t *testing.T) {
+	oldRun := runSecurity
+	t.Cleanup(func() { runSecurity = oldRun })
+
+	called := false
+	runSecurity = func(args []string, stdin string) (string, int, error) {
+		called = true
+		return "", 0, nil
+	}
+
+	for _, bad := range []string{"p::10.0.0.1\ndelete-keychain", "p::10.0.0.1\rbad", "p::10.0.0.1\x00x"} {
+		if platformSetPassword(bad, "secret") {
+			t.Fatalf("platformSetPassword(%q) = true, want false", bad)
+		}
+		if got := platformGetPassword(bad); got != "" {
+			t.Fatalf("platformGetPassword(%q) = %q, want empty", bad, got)
+		}
+		platformDeletePassword(bad)
+	}
+	if called {
+		t.Fatal("runSecurity should never be invoked when account contains control characters")
+	}
+}

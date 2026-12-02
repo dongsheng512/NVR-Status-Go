@@ -93,7 +93,10 @@ func (s *Service) StorageStatus() ([]model.Drive, error) {
 			return nil, err
 		}
 	}
-	if err != nil || strings.TrimSpace(text) == "" {
+	if err != nil {
+		return []model.Drive{}, err
+	}
+	if strings.TrimSpace(text) == "" {
 		return []model.Drive{}, nil
 	}
 	root, err := xmlnode.Parse(text)

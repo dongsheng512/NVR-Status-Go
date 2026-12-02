@@ -780,3 +780,35 @@ func TestStoreConcurrentReadWrite(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCorruptConfigPreservesLoadErr(t *testing.T) {
+	newFakeKeyring(false).install(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profiles.json")
+	if err := os.WriteFile(path, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := New(path)
+	if store.LoadErr() == nil {
+		t.Fatal("LoadErr() = nil for corrupt profiles.json, want non-nil error")
+	}
+}
+
+func TestUpdateAndImportRejectControlChars(t *testing.T) {
+	newFakeKeyring(false).install(t)
+	dir := t.TempDir()
+	store := New(filepath.Join(dir, "profiles.json"))
+
+	bad := sampleProfile("10.0.0.1\ninjected", "pw")
+	if err := store.UpdateProfile("默认", bad); err == nil {
+		t.Fatal("UpdateProfile should reject device IP with newline")
+	}
+
+	impPath := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(impPath, []byte(`{"name":"bad","devices":[{"name":"ok","ip":"10.0.0.1\nboom","port":80,"username":"admin"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ImportProfile(impPath, "bad"); err == nil {
+		t.Fatal("ImportProfile should reject device IP with newline")
+	}
+}

@@ -2,11 +2,13 @@ package recording
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"nvrstatus/internal/model"
+	"nvrstatus/internal/util"
 	"nvrstatus/internal/xmlnode"
 )
 
@@ -364,5 +366,42 @@ func TestJudgeRecordingOKChecksAudioProbeBad(t *testing.T) {
 	}
 	if got := JudgeRecordingOK(&r); got != model.StatusBad {
 		t.Fatalf("JudgeRecordingOK = %q, want %q", got, model.StatusBad)
+	}
+}
+
+type cancelOnPostFetcher struct {
+	fakeFetcher
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (f *cancelOnPostFetcher) Context() context.Context { return f.ctx }
+func (f *cancelOnPostFetcher) Post(endpoint, body string) (string, error) {
+	f.cancel()
+	return "", util.ErrCancelled
+}
+
+func TestRecordingStatusPropagatesCancelOnLastTrack(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := &cancelOnPostFetcher{
+		fakeFetcher: fakeFetcher{
+			get: map[string]string{
+				"/ContentMgmt/record/tracks": `<TrackList><Track><id>101</id><Channel>101</Channel><Actions><Record>true</Record></Actions></Track></TrackList>`,
+			},
+			cameras: []model.Camera{{ID: "1", Name: "前门", Online: "true"}},
+		},
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	s := &Service{
+		F:                  f,
+		LookbackMinutes:    60,
+		SearchWorkers:      2,
+		CheckDiskRecording: true,
+	}
+	_, err := s.RecordingStatus()
+	if !errors.Is(err, util.ErrCancelled) {
+		t.Fatalf("RecordingStatus err = %v, want util.ErrCancelled", err)
 	}
 }

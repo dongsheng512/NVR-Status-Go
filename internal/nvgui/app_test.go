@@ -378,7 +378,7 @@ func TestDeviceTargetSticksAcrossFrames(t *testing.T) {
 func TestQuickDeepToggle(t *testing.T) {
 	app := newTestApp(t)
 	tt := ui.NewTester(app.View, 1280, 820)
-	if err := tt.Click("深度抽检"); err != nil {
+	if err := tt.Click("深度巡检"); err != nil {
 		t.Fatalf("click deep: %v", err)
 	}
 	tt.Frame()
@@ -386,8 +386,8 @@ func TestQuickDeepToggle(t *testing.T) {
 		t.Fatal("deep check did not turn on")
 	}
 	tt.Frame()
-	if err := tt.Click("深度抽检"); err != nil {
-		t.Fatalf("click deep off: %v", err)
+	if err := tt.Click("快速巡检"); err != nil {
+		t.Fatalf("click quick: %v", err)
 	}
 	tt.Frame()
 	if app.opt.DeepAVCheck {
@@ -531,5 +531,162 @@ func TestScanCompletesWithAsyncPost(t *testing.T) {
 	}
 	if app.report == nil || app.report.Error != "" {
 		t.Fatalf("expected valid report, got %+v; logs=%v", app.report, app.logs)
+	}
+}
+
+func TestTargetDevicesReturnsCopyAndRenamePreservesSelection(t *testing.T) {
+	app := newTestApp(t)
+	app.devices = []model.Device{
+		{Name: "NVR-1", IP: "192.0.2.1", Port: 80, Username: "admin"},
+		{Name: "NVR-2", IP: "192.0.2.2", Port: 80, Username: "admin"},
+	}
+	app.target = allDevices
+	devs := app.targetDevices()
+	devs[0].Name = "MUTATED"
+	if app.devices[0].Name != "NVR-1" {
+		t.Fatalf("targetDevices aliased app.devices: got %q", app.devices[0].Name)
+	}
+
+	// Rename device 1 and verify selectedDev stays valid.
+	app.editingDevice = 1
+	app.selectedDev = 1
+	app.target = "NVR-2"
+	app.draftName = "NVR-2-Renamed"
+	app.draftIP = "192.0.2.2"
+	app.draftPort = "80"
+	app.draftUser = "admin"
+	app.commitDeviceForm()
+	if app.deviceErr != "" {
+		t.Fatalf("unexpected deviceErr: %q", app.deviceErr)
+	}
+	if app.selectedDev != 1 || app.target != "NVR-2-Renamed" {
+		t.Fatalf("after rename: selectedDev=%d target=%q", app.selectedDev, app.target)
+	}
+
+	// Duplicate name must be rejected.
+	app.editingDevice = -1
+	app.draftName = "NVR-1"
+	app.draftIP = "192.0.2.3"
+	app.draftPort = "80"
+	app.draftUser = "admin"
+	app.commitDeviceForm()
+	if app.deviceErr == "" {
+		t.Fatal("duplicate device name should set deviceErr")
+	}
+	if len(app.devices) != 2 {
+		t.Fatalf("duplicate device should not be added: len=%d", len(app.devices))
+	}
+}
+
+func TestScanDoneRemainsNonNilAfterFastFinish(t *testing.T) {
+	app := newTestApp(t)
+	app.scanDone = make(chan struct{})
+	app.finishScan(&model.Report{DeviceName: "NVR-Fast", IP: "192.0.2.9"})
+	done := app.ScanDone()
+	if done == nil {
+		t.Fatal("ScanDone() returned nil after finishScan")
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("ScanDone() channel should already be closed")
+	}
+}
+
+func TestAlarmsAndSysStatusRender(t *testing.T) {
+	app := newTestApp(t)
+	app.report = &model.Report{
+		DeviceName: "NVR-Alarm",
+		IP:         "192.0.2.10",
+		Info:       map[string]string{"型号": "DS-8864", "固件版本": "V4.84"},
+		SysStatus:  map[string]string{"运行时长": "2天3小时", "内存使用率": "54.3%"},
+		Health: model.HealthSummary{
+			Status:   model.StatusWarn,
+			Warnings: []string{"1块硬盘处于休眠状态"},
+		},
+		Alarms: []model.Alarm{
+			{Type: "硬盘异常", Disk: "hdd2", Description: "磁盘掉线"},
+		},
+	}
+	tt := ui.NewTester(app.View, 1280, 820)
+	if !tt.HasText("活动报警 1 条 · 预警 1 条") {
+		t.Fatalf("missing alarm summary header; texts=%v", tt.Texts())
+	}
+	if !tt.HasText("[报警] 硬盘异常 · hdd2 · 磁盘掉线") {
+		t.Fatalf("missing alarm detail text; texts=%v", tt.Texts())
+	}
+	if !tt.HasText("运行 2天3小时") || !tt.HasText("内存 54.3%") {
+		t.Fatalf("missing SysStatus in header; texts=%v", tt.Texts())
+	}
+}
+
+func TestPickInitialReportIndex(t *testing.T) {
+	reps := []model.Report{
+		{DeviceName: "OK", Health: model.HealthSummary{Status: "良好"}},
+		{DeviceName: "Warn", Health: model.HealthSummary{Status: model.StatusWarn}},
+		{DeviceName: "Fail", Error: "timeout"},
+	}
+	if got := pickInitialReportIndex(reps); got != 2 {
+		t.Fatalf("pickInitialReportIndex = %d, want 2 (Error)", got)
+	}
+	reps[2] = model.Report{DeviceName: "OK2", Health: model.HealthSummary{Status: "良好"}}
+	if got := pickInitialReportIndex(reps); got != 1 {
+		t.Fatalf("pickInitialReportIndex = %d, want 1 (Warn)", got)
+	}
+	reps[1].Health.Status = "良好"
+	if got := pickInitialReportIndex(reps); got != 0 {
+		t.Fatalf("pickInitialReportIndex = %d, want 0", got)
+	}
+}
+
+func TestVisibleRecordsDescendingSortStrictWeakOrder(t *testing.T) {
+	app := newTestApp(t)
+	app.report = &model.Report{
+		DeviceName: "NVR-Sort",
+		Records: []model.Record{
+			{Channel: "cam-a", Name: "相同名称", RecordingOK: model.StatusOK},
+			{Channel: "cam-b", Name: "相同名称", RecordingOK: model.StatusBad},
+			{Channel: "cam-c", Name: "不同名称", RecordingOK: model.StatusOK},
+		},
+	}
+	for _, col := range []string{"channel", "name", "recording"} {
+		app.table.Sort = &ui.SortOrder{Column: col, Descending: true}
+		got1 := app.visibleRecords()
+		got2 := app.visibleRecords()
+		if len(got1) != 3 || len(got2) != 3 {
+			t.Fatalf("col=%s len=%d", col, len(got1))
+		}
+		for i := range got1 {
+			if got1[i].Channel != got2[i].Channel {
+				t.Fatalf("col=%s unstable descending sort: %v vs %v", col, got1, got2)
+			}
+		}
+		if col == "recording" && got1[0].RecordingOK != model.StatusOK {
+			t.Fatalf("recording descending should put OK last->first, got %q first", got1[0].RecordingOK)
+		}
+	}
+}
+
+func TestDeviceFormAcceptsHostname(t *testing.T) {
+	app := newTestApp(t)
+	app.editingDevice = -1
+	app.draftName = "NVR-DDNS"
+	app.draftIP = "nvr-office.local"
+	app.draftPort = "80"
+	app.draftUser = "admin"
+	app.commitDeviceForm()
+	if app.deviceErr != "" {
+		t.Fatalf("valid hostname rejected: %q", app.deviceErr)
+	}
+	if len(app.devices) == 0 || app.devices[len(app.devices)-1].IP != "nvr-office.local" {
+		t.Fatalf("hostname device not saved: %+v", app.devices)
+	}
+
+	app.editingDevice = -1
+	app.draftName = "NVR-Bad"
+	app.draftIP = "bad host/1"
+	app.commitDeviceForm()
+	if app.deviceErr == "" {
+		t.Fatal("invalid hostname should set deviceErr")
 	}
 }
