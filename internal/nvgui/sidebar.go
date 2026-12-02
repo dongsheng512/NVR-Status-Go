@@ -239,6 +239,12 @@ func (a *App) settingsBar(c *ui.Context, t *ui.Theme) {
 			a.opt.AVSave = false
 		}
 		a.saveProfile()
+		if a.scanning || a.singleCheck {
+			c.Toast("模式已保存，修改在下一次巡检生效")
+		}
+	}
+	if a.scanning || a.singleCheck {
+		ui.Text(c, "巡检进行中，修改在下一次巡检生效").FontSize(9).TextColor(t.TextMuted)
 	}
 	if a.opt.DeepAVCheck && !a.ffmpegAvailable() {
 		ui.Text(c, "ffmpeg 缺失，深度抽检将自动降级").FontSize(9).TextColor(t.Warning)

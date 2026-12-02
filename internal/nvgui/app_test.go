@@ -690,3 +690,21 @@ func TestDeviceFormAcceptsHostname(t *testing.T) {
 		t.Fatal("invalid hostname should set deviceErr")
 	}
 }
+
+func TestSettingsHintWhileScanning(t *testing.T) {
+	app := newTestApp(t)
+	tt := ui.NewTester(app.View, 1280, 820)
+	if tt.HasText("修改在下一次巡检生效") {
+		t.Fatal("hint should not show when idle")
+	}
+	app.scanning = true
+	tt.Frame()
+	if !tt.HasText("修改在下一次巡检生效") {
+		t.Fatalf("sidebar should show next-scan hint while scanning; texts=%v", tt.Texts())
+	}
+	app.settingsOpen = true
+	tt.Frame()
+	if !tt.HasText("巡检进行中，修改在下一次巡检生效") {
+		t.Fatalf("settings dialog should show next-scan hint while scanning; texts=%v", tt.Texts())
+	}
+}

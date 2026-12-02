@@ -98,11 +98,18 @@ func (a *App) settingsDialog(c *ui.Context, t *ui.Theme) {
 					a.resetScanOptions()
 					c.Toast("已恢复默认扫描设置")
 				})
-				ui.Text(c, "设置会随当前档案保存").FontSize(10).TextColor(t.TextMuted)
+				if a.scanning || a.singleCheck {
+					ui.Text(c, "巡检进行中，修改在下一次巡检生效").FontSize(10).TextColor(t.Warning)
+				} else {
+					ui.Text(c, "设置会随当前档案保存").FontSize(10).TextColor(t.TextMuted)
+				}
 				ui.Spacer(c)
 				ui.PrimaryButton(c.Key("settings-done"), "完成").MinWidth(90).OnClick(func() {
 					a.saveProfile()
 					a.settingsOpen = false
+					if a.scanning || a.singleCheck {
+						c.Toast("设置已保存，修改在下一次巡检生效")
+					}
 				})
 			})
 		})
