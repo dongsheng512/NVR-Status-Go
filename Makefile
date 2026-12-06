@@ -1,4 +1,4 @@
-.PHONY: build test vet cli gui agent app run ffmpeg tools fmt clean
+.PHONY: build test vet cli gui agent app win run ffmpeg tools fmt clean
 
 # MyGo 要求 Go 1.27+；本机默认模块缓存不可写时（表现为停在
 # `go: downloading ...` 很久或被 SIGTERM），可覆盖：
@@ -27,6 +27,11 @@ agent:
 # /opt/homebrew/bin），深度抽检会静默降级。
 app: ffmpeg
 	$(GOENV) go tool mygo build
+
+# 打包 Windows amd64 绿色版与 NSIS 安装包（如 resources/windows/bin/ 下放有
+# ffmpeg.exe/ffprobe.exe 会一并打入；macOS 需先 `brew install makensis`）。
+win:
+	$(GOENV) go tool mygo build -platform windows/amd64
 
 # 日常验证：构建带 ffmpeg 的 .app 并以新进程启动。
 # -n 必须留：open 对同一个 bundle 默认复用已运行的实例，改了代码重编后会看起来"没变"。

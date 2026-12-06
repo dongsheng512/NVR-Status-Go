@@ -45,7 +45,14 @@ type credentialW struct {
 
 func platformAvailable() bool { return true }
 
+func hasUnsafeControl(s string) bool {
+	return strings.ContainsAny(s, "\r\n\x00")
+}
+
 func platformSetPassword(account, password string) bool {
+	if hasUnsafeControl(Service) || hasUnsafeControl(account) {
+		return false
+	}
 	target, err := syscall.UTF16PtrFromString(winTarget(account))
 	if err != nil {
 		return false
@@ -93,6 +100,9 @@ func deleteLegacyIfOwned(account string) {
 }
 
 func platformGetPassword(account string) string {
+	if hasUnsafeControl(Service) || hasUnsafeControl(account) {
+		return ""
+	}
 	if pw := readCredential(winTarget(account), ""); pw != "" {
 		return pw
 	}
@@ -102,6 +112,9 @@ func platformGetPassword(account string) string {
 }
 
 func platformDeletePassword(account string) {
+	if hasUnsafeControl(Service) || hasUnsafeControl(account) {
+		return
+	}
 	if target, err := syscall.UTF16PtrFromString(winTarget(account)); err == nil {
 		_, _, _ = procCredDelete.Call(uintptr(unsafe.Pointer(target)), credTypeGeneric, 0)
 		runtime.KeepAlive(target)

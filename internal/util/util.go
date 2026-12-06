@@ -254,7 +254,11 @@ func Tools() map[string]string {
 			if found[name] != "" {
 				continue
 			}
-			for _, exe := range []string{name, name + ".exe"} {
+			names := []string{name, name + ".exe"}
+			if runtime.GOOS == "windows" {
+				names = []string{name + ".exe", name}
+			}
+			for _, exe := range names {
 				p := filepath.Join(dir, exe)
 				if real, err := filepath.EvalSymlinks(p); err == nil {
 					p = real
