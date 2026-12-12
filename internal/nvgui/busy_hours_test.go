@@ -2,14 +2,11 @@ package nvgui
 
 import "testing"
 
-// The GUI stores the preferred hours in numberFieldState, not in a.opt. Make
-// sure they actually reach ScanOptions, otherwise the setting is cosmetic even
-// after the probe window logic is fixed.
 func TestOptionsCarryPreferredHours(t *testing.T) {
 	app := newTestApp(t)
-	app.busyStart.set(9)
-	app.busyEnd.set(18)
-	app.busyDaysAgo.set(2)
+	app.busyStart.Set(9)
+	app.busyEnd.Set(18)
+	app.busyDaysAgo.Set(2)
 
 	o := app.options()
 	if o.BusyStart != 9 || o.BusyEnd != 18 || o.BusyDaysAgo != 2 {

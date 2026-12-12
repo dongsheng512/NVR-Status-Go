@@ -58,10 +58,9 @@ func TestGUIScanWiring(t *testing.T) {
 	port, _ := strconv.Atoi(u.Port())
 
 	app := newTestApp(t)
-	app.devices = []model.Device{{Name: "NVR-GUI", IP: u.Hostname(), Port: port, Username: "admin", Password: "pw"}}
-	app.target = "NVR-GUI"
-	app.opt = model.DefaultScanOptions()
-	app.syncFormFromOptions()
+	app.devices.Set([]model.Device{{Name: "NVR-GUI", IP: u.Hostname(), Port: port, Username: "admin", Password: "pw"}})
+	app.target.Set("NVR-GUI")
+	app.applyOptions(model.DefaultScanOptions())
 
 	app.startScan()
 	done := app.ScanDone()
@@ -70,16 +69,17 @@ func TestGUIScanWiring(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("scan did not finish")
 	}
-	if app.report == nil {
-		t.Fatalf("scan did not finish; scanning=%v logs=%v", app.scanning, app.logs)
+	rep := app.report.Peek()
+	if rep == nil {
+		t.Fatalf("scan did not finish; scanning=%v logs=%v", app.scanning.Peek(), app.logs.Peek())
 	}
-	if app.report.Error != "" {
-		t.Fatalf("report error: %s", app.report.Error)
+	if rep.Error != "" {
+		t.Fatalf("report error: %s", rep.Error)
 	}
-	if len(app.report.Records) != 1 || app.report.Records[0].Name != "前门" {
-		t.Fatalf("records = %+v", app.report.Records)
+	if len(rep.Records) != 1 || rep.Records[0].Name != "前门" {
+		t.Fatalf("records = %+v", rep.Records)
 	}
-	if app.progress != 1 {
-		t.Fatalf("progress = %v", app.progress)
+	if app.progress.Peek() != 1 {
+		t.Fatalf("progress = %v", app.progress.Peek())
 	}
 }

@@ -2,11 +2,14 @@ package nvgui
 
 import (
 	"fmt"
+	"math"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"nvrstatus/internal/export"
@@ -14,228 +17,344 @@ import (
 	"nvrstatus/internal/model"
 )
 
-// dialogs renders every modal/alert the app can show. It runs at the end of
-// the frame so a dialog sits above the page.
-func (a *App) dialogs(c *ui.Context, t *ui.Theme) {
-	a.profileDialogModal(c, t)
-	a.deviceFormModal(c, t)
-	a.settingsDialog(c, t)
-	a.confirmModal(c, t)
-	a.historyModal(c, t)
+// dialogs mounts every modal/alert the app can show once inside View.
+func (a *App) dialogs() {
+	a.profileDialogModal()
+	a.deviceFormModal()
+	a.settingsDialog()
+	a.confirmModal()
+	a.historyModal()
 }
 
 // ---- scan settings --------------------------------------------------------
 
-// formatSettingNumber renders a setting value with the decimals of its step.
-func formatSettingNumber(v float64, step float64) string {
+func formatSettingNumber(v, step float64) string {
 	decimals := 0
-	if s := strconv.FormatFloat(step, 'f', -1, 64); strings.Contains(s, ".") {
-		decimals = len(s) - strings.IndexByte(s, '.') - 1
+	if str := strconv.FormatFloat(step, 'f', -1, 64); strings.Contains(str, ".") {
+		decimals = len(str) - strings.IndexByte(str, '.') - 1
 	}
 	return strconv.FormatFloat(v, 'f', decimals, 64)
 }
 
-// numberField is a text input with a vertical stepper inside its right edge,
-// replacing ui.NumberInput's external − / + buttons.
-func numberField(c *ui.Context, key string, n *numberFieldState, lo, hi, step float64) ui.Element {
-	t := c.Theme()
-	if !n.Handle.Focused(c) {
-		want := formatSettingNumber(n.Value, step)
-		if n.Text != want {
-			n.Text = want
+func snapSettingNumber(v, lo, hi, step float64) float64 {
+	if v < lo {
+		v = lo
+	}
+	if v > hi {
+		v = hi
+	}
+	if step > 0 {
+		v = lo + math.Round((v-lo)/step)*step
+		if v > hi {
+			v = hi
+		}
+		if v < lo {
+			v = lo
 		}
 	}
-	row := ui.Row(c).Height(34).Border(1, t.Border).Radius(t.Radius).
-		Background(t.Surface).Shrink(0).AlignItems(ui.Stretch)
-	row.Children(func() {
-		in := ui.TextInput(c.Key(key), &n.Text).Border(0, ui.Transparent).Background(ui.Transparent).
-			Grow(1).Bind(&n.Handle)
-		if in.Changed() {
-			if v, err := strconv.ParseFloat(strings.TrimSpace(n.Text), 64); err == nil {
-				if v < lo {
-					v = lo
-				}
-				if v > hi {
-					v = hi
-				}
-				n.Value = v
-			}
-		}
-		ui.Stepper(c.Key(key+"-step"), &n.Value, lo, hi, step).
-			Width(24).Shrink(0).Border(0, ui.Transparent).Background(ui.Transparent)
-	})
-	return row
+	return v
 }
 
-func (a *App) settingsDialog(c *ui.Context, t *ui.Theme) {
-	if !a.settingsOpen {
-		return
-	}
-	open := true
-	ui.Modal(c, &open, func() {
-		ui.Column(c).Width(600).Gap(14).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "扫描设置").FontSize(15).Bold()
-				ui.Spacer(c)
-				if a.ffmpegAvailable() {
-					ui.Badge(c, "ffmpeg 可用")
-				} else {
-					ui.Badge(c, "ffmpeg 缺失").Tooltip("未找到 ffmpeg/ffprobe，深度抽检将自动降级")
-				}
-			})
-			// MaxHeight rather than a fixed Height: the dialog is as tall as its
-			// content and only scrolls when the window is too short for it. The
-			// bound has to clear the tallest state (deep check + saving samples),
-			// or the last row is clipped with no scrollbar to hint there is more.
-			ui.Scroll(c).MaxHeight(510).Children(func() {
-				ui.Column(c).Gap(12).Children(func() {
-					a.settingsBasics(c, t)
-					a.settingsDeepAV(c, t)
-				})
-			})
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Button(c.Key("settings-reset"), "恢复默认").FontSize(11).OnClick(func() {
-					a.resetScanOptions()
-					c.Toast("已恢复默认扫描设置")
-				})
-				if a.scanning || a.singleCheck {
-					ui.Text(c, "巡检进行中，修改在下一次巡检生效").FontSize(10).TextColor(t.Warning)
-				} else {
-					ui.Text(c, "设置会随当前档案保存").FontSize(10).TextColor(t.TextMuted)
-				}
-				ui.Spacer(c)
-				ui.PrimaryButton(c.Key("settings-done"), "完成").MinWidth(90).OnClick(func() {
-					a.saveProfile()
-					a.settingsOpen = false
-					if a.scanning || a.singleCheck {
-						c.Toast("设置已保存，修改在下一次巡检生效")
+// stepperField renders a unified macOS-style numeric field with an embedded
+// vertical stepper inside the right edge of the border.
+func stepperField(value *ui.Signal[float64], lo, hi, step float64, label string, width float32) ui.Element {
+	shown := value.Peek()
+	text := ui.NewSignal(formatSettingNumber(shown, step))
+	ui.Watch(value.Get, func(v, _ float64) {
+		if v != shown {
+			shown = v
+			text.Set(formatSettingNumber(v, step))
+		}
+	})
+
+	box := ui.Row().Style(
+		s.Width(width),
+		s.Height(30),
+		s.Align(s.Stretch),
+		s.Radius(6),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.Background(s.Palette.Surface),
+		s.Overflow(s.Clip),
+		s.NoShrink(true),
+		s.FocusWithin(s.BorderColor(s.Palette.Accent)),
+	)
+	box.Children(func() {
+		ui.TextInput(text).
+			OnChange(func() {
+				raw := strings.TrimSpace(text.Peek())
+				if v, err := strconv.ParseFloat(raw, 64); err == nil && v >= lo && v <= hi {
+					snapped := snapSettingNumber(v, lo, hi, step)
+					shown = snapped
+					if snapped != value.Peek() {
+						value.Set(snapped)
 					}
-				})
+				}
+			}).
+			Label(label).
+			FocusRing(false).
+			Style(
+				s.Grow(1),
+				s.MinWidth(0),
+				s.BorderWidth(0),
+				s.Background(s.Transparent),
+				s.Padding(0, 6),
+				s.FontSize(12),
+				s.FontFeatures("tnum"),
+			).
+			OnFocus(func(in bool) {
+				if !in {
+					shown = value.Peek()
+					text.Set(formatSettingNumber(shown, step))
+				}
+			}).
+			OnKey(func(k ui.KeyEvent) bool {
+				if k.Mods != 0 {
+					return false
+				}
+				switch k.Key {
+				case ui.KeyUp:
+					next := snapSettingNumber(value.Peek()+step, lo, hi, step)
+					shown = next
+					value.Set(next)
+					text.Set(formatSettingNumber(next, step))
+					return true
+				case ui.KeyDown:
+					next := snapSettingNumber(value.Peek()-step, lo, hi, step)
+					shown = next
+					value.Set(next)
+					text.Set(formatSettingNumber(next, step))
+					return true
+				}
+				return false
+			})
+
+		ui.Box().Style(s.Width(1), s.AlignSelf(s.Stretch), s.Background(s.Palette.Border.Alpha(0.6)))
+
+		ui.Stepper(value, lo, hi, step).
+			Label(label+" 微调").
+			OnChange(func() {
+				shown = value.Peek()
+				text.Set(formatSettingNumber(shown, step))
+			}).
+			Style(
+				s.Width(22),
+				s.NoShrink(true),
+				s.BorderWidth(0),
+				s.Background(s.Transparent),
+				s.Radius(0),
+			)
+	})
+	return box
+}
+
+func (a *App) settingsDialog() {
+	c := ui.Current()
+	ui.Watch(a.settingsOpen.Get, func(open, prev bool) {
+		if prev && !open {
+			a.saveProfile()
+		}
+	})
+
+	ui.Dialog(a.settingsOpen, func(panel ui.Element) {
+		panel.Label("扫描设置").Style(s.Width(600), s.Gap(14))
+		ui.Row().Style(s.Align(s.Center)).Children(func() {
+			ui.Text("扫描设置").Style(s.FontSize(15), s.FontWeight(s.Bold))
+			ui.Spacer()
+			if a.ffmpegAvailable() {
+				ui.Badge("ffmpeg 可用")
+			} else {
+				ui.Badge("ffmpeg 缺失").Tooltip("未找到 ffmpeg/ffprobe，深度抽检将自动降级")
+			}
+		})
+
+		ui.ScrollView().Style(s.MaxHeight(520)).Children(func() {
+			ui.Column().Style(s.Gap(12), s.Width(s.Fill)).Children(func() {
+				a.settingsBasics()
+				a.settingsDeepAV()
+			})
+		})
+
+		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.Button("恢复默认").Style(s.FontSize(11)).OnClick(func() {
+				a.resetScanOptions()
+				c.Toast("已恢复默认扫描设置")
+			})
+			ui.Show(func() bool { return a.scanning.Get() || a.singleCheck.Get() }, func() {
+				ui.Text("巡检进行中，修改在下一次巡检生效").Style(s.FontSize(10), s.TextColor(s.Palette.Warning))
+			}, func() {
+				ui.Text("设置会随当前档案保存").Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+			})
+			ui.Spacer()
+			ui.PrimaryButton("完成").Style(s.MinWidth(90)).OnClick(func() {
+				a.saveProfile()
+				a.settingsOpen.Set(false)
+				if a.scanning.Peek() || a.singleCheck.Peek() {
+					c.Toast("设置已保存，修改在下一次巡检生效")
+				}
 			})
 		})
 	})
-	if !open {
-		a.settingsOpen = false
-		a.saveProfile()
-	}
 }
 
-// resetScanOptions puts the whole form back to the shipped defaults. The form
-// keeps numbers in numberFieldState and flags in a.opt, so both halves have to
-// be reset — syncFormFromOptions is what copies the latter into the former.
 func (a *App) resetScanOptions() {
-	a.opt = model.DefaultScanOptions()
-	a.syncFormFromOptions()
+	a.applyOptions(model.DefaultScanOptions())
 	a.saveProfile()
 }
 
-// settingsBasics is the first group: full-width single-column rows, since three
-// fields do not need splitting. Checkboxes use an empty label so they line up
-// with the controls above them.
-func (a *App) settingsBasics(c *ui.Context, t *ui.Theme) {
-	settingsGroup(c, t, "基础", func() {
-		settingField(c, t, "回溯窗口", func() {
-			numberField(c, "lookback", &a.lookbackValue, 1, 43200, 1).Width(96)
-			ui.Select(c.Key("lookback-unit"), &a.lookbackUnit, []string{"分钟", "小时", "天"}).Width(84)
+func (a *App) settingsBasics() {
+	settingsGroup("基础", func() {
+		settingField("回溯窗口", func() {
+			stepperField(a.lookbackValue, 1, 43200, 1, "回溯窗口", 88)
+			ui.Select(a.lookbackUnit, []string{"分钟", "小时", "天"}).Label("回溯单位").Style(s.Width(84), s.Height(30))
+		}, a.lookbackValue, 1, 43200, 1)
+
+		ui.Row().Style(s.Gap(20), s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text("落盘并发").Scrub(a.workers, 1, 16, 1).
+					Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(68), s.SingleLine(true))
+				stepperField(a.workers, 1, 16, 1, "落盘检查并发", 82)
+				unitLabel("1–16")
+			})
+			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text("设备并发").Scrub(a.deviceWorkers, 1, 4, 1).
+					Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(68), s.SingleLine(true))
+				stepperField(a.deviceWorkers, 1, 4, 1, "设备并发", 82)
+				unitLabel("1–4 台")
+			})
 		})
-		settingField(c, t, "落盘检查并发", func() {
-			numberField(c, "workers", &a.workers, 1, 16, 1).Width(96).Tooltip("1–16")
-		})
-		settingField(c, t, "设备并发", func() {
-			numberField(c, "device-workers", &a.deviceWorkers, 1, 4, 1).Width(96).Tooltip("1–4，同时巡检的 NVR 台数")
-		})
-		settingField(c, t, "", func() {
-			ui.Checkbox(c.Key("no-search"), &a.opt.NoSearch, "跳过落盘检索（最快，仅查计划与音频配置）").FontSize(11)
-		})
+
+		ui.Divider()
+		ui.Switch(a.noSearch, "跳过落盘检索（最快，仅查计划与音频配置）").Style(s.FontSize(11))
 	})
 }
 
-// settingsDeepAV is the second group: two named, visibly separated columns.
-// Left covers what and how much is probed, right covers when and where samples
-// go. Everything below the switch stays in place but disabled while deep
-// checking is off, so flipping it does not change the dialog's height. The
-// switch itself must stay outside that block, or it could never be turned on.
-func (a *App) settingsDeepAV(c *ui.Context, t *ui.Theme) {
-	deep := &a.opt.DeepAVCheck
-	settingsGroup(c, t, "深度音视频抽检", func() {
-		// The switch spans both columns, so it starts at the group's left edge
-		// rather than at either column's control line.
-		ui.Checkbox(c.Key("deep"), deep, "启用短时 RTSP 音视频抽检").FontSize(11).
-			Tooltip("需要 ffmpeg；缺失时自动降级").
-			OnChange(func() {
-				if !*deep {
-					a.opt.AVSave = false
+func (a *App) settingsDeepAV() {
+	deepOn := ui.NewSignal(a.modeSeg.Peek() == 1)
+	ui.Watch(a.modeSeg.Get, func(m, _ int) {
+		deepOn.Set(m == 1)
+	})
+
+	ui.Column().Style(
+		s.Gap(10),
+		s.Padding(12),
+		s.Radius(8),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.Width(s.Fill),
+	).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).Children(func() {
+			ui.Text("深度音视频抽检").Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(s.Palette.TextMuted))
+			ui.Text("短时 RTSP 音视频抽检").Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+			ui.Spacer()
+			ui.Text(func() string {
+				if a.modeSeg.Get() == 1 {
+					return "已启用"
 				}
-			})
-		ui.Column(c).Gap(4).Disabled(!*deep).Children(func() {
-			settingsColumns(c, t,
-				func() {
-					colHeading(c, t, "抽检范围与质量")
-					columnField(c, t, "每路抽检时长", func() {
-						numberField(c, "av-seconds", &a.avSeconds, 3, 12, 1).Width(96).Tooltip("3–12 秒")
-						unitLabel(c, t, "秒")
-					})
-					columnField(c, t, "抽检并发", func() {
-						numberField(c, "av-workers", &a.avWorkers, 1, 3, 1).Width(96).Tooltip("1–3")
-					})
-					columnField(c, t, "最多抽检通道", func() {
-						numberField(c, "av-limit", &a.avLimit, 0, 256, 1).Width(96).Tooltip("0 表示全部")
-						unitLabel(c, t, "0 = 全部")
-					})
-					columnField(c, t, "静音阈值", func() {
-						numberField(c, "silence", &a.silenceDB, -100, 0, 1).Width(96)
-						unitLabel(c, t, "dB")
-					})
-				},
-				func() {
-					colHeading(c, t, "时段与保存")
-					columnField(c, t, "优先时段", func() {
-						numberField(c, "busy-start", &a.busyStart, 0, 23, 1).Width(60)
-						unitLabel(c, t, "–")
-						numberField(c, "busy-end", &a.busyEnd, 1, 24, 1).Width(60)
-						unitLabel(c, t, "时")
-					})
-					columnField(c, t, "抽检日", func() {
-						numberField(c, "busy-days", &a.busyDaysAgo, 0, 30, 1).Width(96)
-						unitLabel(c, t, "0 = 今天")
-					})
-					columnField(c, t, "", func() {
-						ui.Checkbox(c.Key("av-save"), &a.opt.AVSave, "保存抽检片段到本机").FontSize(11)
-					})
-					// Keep the folder row inside 时段与保存. A narrow field is
-					// fine here: the full path is available in the tooltip. Always
-					// present, disabled rather than hidden, so checking the box
-					// does not change the dialog's height.
-					ui.Column(c).Disabled(!a.opt.AVSave).Children(func() {
-						columnField(c, t, "保存目录", func() {
-							tip := "留空使用默认目录（应用数据目录/av_samples）"
-							if a.saveRoot != "" {
-								tip = a.saveRoot
-							}
-							ui.TextInput(c.Key("save-root"), &a.saveRoot).
-								Placeholder("默认目录").Width(104).Tooltip(tip)
-							ui.Button(c.Key("save-root-browse"), "选择…").Shrink(0).
-								MinWidth(46).Tooltip("选择保存抽检片段的文件夹").OnClick(a.chooseSaveRoot)
-						})
-					})
+				return "已关闭"
+			}).Style(
+				s.FontSize(10),
+				s.Dynamic(func() s.Attr {
+					if a.modeSeg.Get() == 1 {
+						return s.TextColor(s.Palette.Accent)
+					}
+					return s.TextColor(s.Palette.TextMuted)
+				}),
+			)
+			ui.Switch(deepOn, "").
+				Label("启用深度音视频抽检").
+				Tooltip("需要 ffmpeg；缺失时自动降级").
+				OnChange(func() {
+					if deepOn.Peek() {
+						a.modeSeg.Set(1)
+					} else {
+						a.modeSeg.Set(0)
+						a.avSave.Set(false)
+					}
 				})
 		})
+
+		ui.Column().
+			Disabled(func() bool { return a.modeSeg.Get() == 0 }).
+			Style(s.Gap(10), s.Width(s.Fill), s.Disabled(s.Opacity(0.5))).
+			Children(func() {
+				settingsColumns(
+					func() {
+						colHeading("抽检参数")
+						columnFieldScrub("每路时长", a.avSeconds, 3, 12, 1, func() {
+							stepperField(a.avSeconds, 3, 12, 1, "每路抽检时长", 82)
+							unitLabel("秒")
+						})
+						columnFieldScrub("抽检并发", a.avWorkers, 1, 3, 1, func() {
+							stepperField(a.avWorkers, 1, 3, 1, "抽检并发", 82)
+							unitLabel("1–3")
+						})
+						columnFieldScrub("最多通道", a.avLimit, 0, 256, 1, func() {
+							stepperField(a.avLimit, 0, 256, 1, "最多抽检通道", 82)
+							unitLabel("0 = 全部")
+						})
+						columnFieldScrub("静音阈值", a.silenceDB, -100, 0, 1, func() {
+							stepperField(a.silenceDB, -100, 0, 1, "静音阈值", 82)
+							unitLabel("dB")
+						})
+					},
+					func() {
+						colHeading("优先时段")
+						columnField("优先时段", func() {
+							ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+								stepperField(a.busyStart, 0, 23, 1, "优先开始时段", 62)
+								unitLabel("–")
+								stepperField(a.busyEnd, 1, 24, 1, "优先结束时段", 62)
+								unitLabel("时")
+							})
+						})
+						columnFieldScrub("抽检日", a.busyDaysAgo, 0, 30, 1, func() {
+							stepperField(a.busyDaysAgo, 0, 30, 1, "抽检日", 82)
+							unitLabel("0 = 今天")
+						})
+						ui.Text("优先在指定时段内查找录像片段，避免夜间空画面误报").Style(
+							s.FontSize(10),
+							s.TextColor(s.Palette.TextMuted),
+						)
+					},
+				)
+
+				ui.Divider()
+
+				ui.Column().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+					ui.Switch(a.avSave, "保存抽检片段到本机").Style(s.FontSize(11))
+					ui.Row().
+						Disabled(func() bool { return a.modeSeg.Get() == 0 || !a.avSave.Get() }).
+						Style(s.Align(s.Center), s.Gap(8), s.Width(s.Fill)).
+						Children(func() {
+							ui.Text("保存目录").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(64), s.SingleLine(true))
+							ui.TextInput(a.saveRoot).
+								Placeholder("留空使用默认目录（应用数据目录/av_samples）").
+								Label("保存目录").
+								Tooltip(func() string {
+									if v := a.saveRoot.Get(); v != "" {
+										return v
+									}
+									return "留空使用默认目录（应用数据目录/av_samples）"
+								}).
+								Style(s.Grow(1), s.Height(30))
+							ui.Button("选择…").
+								Tooltip("选择保存抽检片段的文件夹").
+								Style(s.NoShrink(true), s.Height(30), s.MinWidth(58)).
+								OnClick(a.chooseSaveRoot)
+						})
+				})
+			})
 	})
 }
 
-// chooseSaveRoot opens the native folder picker off the UI thread, the same way
-// importProfile/exportProfile do: Dialog.Open posts to the main loop and waits,
-// so calling it on the UI thread would stall the window.
-// openFolderDialog is an indirection so the picker can be stubbed in tests.
 var openFolderDialog = mygo.Dialog.Open
 
 func (a *App) chooseSaveRoot() {
-	current := a.saveRoot // capture before the goroutine to avoid a data race
+	current := a.saveRoot.Peek()
 	go a.pickSaveRoot(current)
 }
 
-// pickSaveRoot is the synchronous body of the picker, split out so tests can
-// drive it without spawning a goroutine or opening a native window.
 func (a *App) pickSaveRoot(current string) {
 	paths, err := openFolderDialog(mygo.OpenDialogOptions{
 		Title:             "选择抽检片段保存目录",
@@ -251,168 +370,170 @@ func (a *App) pickSaveRoot(current string) {
 	a.post(func() { a.applySaveRoot(paths[0]) })
 }
 
-// applySaveRoot is kept separate from the picker so it can be tested without a
-// native dialog. Settings are saved on close too, but persisting here means the
-// choice survives an app crash before the user presses 完成.
 func (a *App) applySaveRoot(path string) {
 	if path == "" {
 		return
 	}
-	a.saveRoot = path
+	a.saveRoot.Set(path)
 	a.saveProfile()
 	a.logf("已设置保存目录："+path, "ok")
 }
 
-// settingsGroup boxes related fields under a title, the way macOS groups a
-// settings form. It keeps the dialog's own background: filling it would make it
-// read as one giant input, since controls are drawn on Surface too.
-func settingsGroup(c *ui.Context, t *ui.Theme, title string, body func()) {
-	ui.Column(c).Gap(8).Padding(12).Radius(t.Radius).Border(1, t.Border).Children(func() {
-		ui.Text(c, title).FontSize(12).Bold().TextColor(t.TextMuted)
+func settingsGroup(title string, body func()) {
+	ui.Column().Style(
+		s.Gap(8),
+		s.Padding(12),
+		s.Radius(8),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.Width(s.Fill),
+	).Children(func() {
+		ui.Text(title).Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(s.Palette.TextMuted))
 		body()
 	})
 }
 
-// settingsColumns splits a group into two named columns with a hairline and a
-// generous gap between them. Fixed widths keep each column's control line
-// predictable; two Grow(1) halves made the right one float in the middle.
-func settingsColumns(c *ui.Context, t *ui.Theme, left, right func()) {
-	ui.Row(c).Gap(24).Children(func() {
-		ui.Column(c).Width(240).Gap(6).Children(left)
-		ui.Divider(c)
-		ui.Column(c).Width(240).Gap(6).Children(right)
+func settingsColumns(left, right func()) {
+	ui.Row().Style(s.Gap(16), s.Align(s.Start), s.Width(s.Fill)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.Gap(8)).Children(left)
+		ui.Box().Style(s.Width(1), s.AlignSelf(s.Stretch), s.Background(s.Palette.Border))
+		ui.Column().Style(s.Grow(1), s.Gap(8)).Children(right)
 	})
 }
 
-func colHeading(c *ui.Context, t *ui.Theme, text string) {
-	ui.Text(c, text).FontSize(11).Bold().TextColor(t.Accent)
+func colHeading(text string) {
+	ui.Text(text).Style(s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(s.Palette.Accent))
 }
 
-// columnField is a form row inside one of the two columns: a narrower label
-// column so a 96pt control still fits in 240pt.
-func columnField(c *ui.Context, t *ui.Theme, label string, control func()) {
-	fieldRow(c, t, 76, label, control)
+func columnField(label string, control func()) {
+	fieldRow(64, label, control)
 }
 
-func settingField(c *ui.Context, t *ui.Theme, label string, control func()) {
-	fieldRow(c, t, 104, label, control)
-}
-
-// fieldRow puts a label in a fixed column with its controls beside it, so
-// controls line up down the dialog. Stacking a label above every field cost two
-// lines each and left most of the dialog width empty.
-func fieldRow(c *ui.Context, t *ui.Theme, labelW float32, label string, control func()) {
-	ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-		ui.Text(c, label).FontSize(11).TextColor(t.TextMuted).Width(labelW).SingleLine()
-		ui.Row(c).Grow(1).Gap(6).AlignItems(ui.Center).Children(control)
+func columnFieldScrub(label string, sig *ui.Signal[float64], lo, hi, step float64, control func()) {
+	ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+		ui.Text(label).Scrub(sig, lo, hi, step).
+			Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(64), s.SingleLine(true))
+		ui.Row().Style(s.Grow(1), s.Gap(6), s.Align(s.Center)).Children(control)
 	})
 }
 
-// unitLabel is the suffix that gives a number its unit, kept out of the label so
-// labels stay short enough for one column.
-func unitLabel(c *ui.Context, t *ui.Theme, text string) {
-	ui.Text(c, text).FontSize(11).TextColor(t.TextMuted).SingleLine()
+func settingField(label string, control func(), sig *ui.Signal[float64], lo, hi, step float64) {
+	ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+		ui.Text(label).Scrub(sig, lo, hi, step).
+			Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(68), s.SingleLine(true))
+		ui.Row().Style(s.Grow(1), s.Gap(8), s.Align(s.Center)).Children(control)
+	})
+}
+
+func fieldRow(labelW float32, label string, control func()) {
+	ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+		ui.Text(label).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(labelW), s.SingleLine(true))
+		ui.Row().Style(s.Grow(1), s.Gap(6), s.Align(s.Center)).Children(control)
+	})
+}
+
+func unitLabel(text string) {
+	ui.Text(text).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 }
 
 // ---- profile dialogs ------------------------------------------------------
 
 func (a *App) beginNewProfile() {
-	a.profileDialog = profileDialogNew
-	a.profileDraft = "新档案"
-	a.profileErr = ""
+	a.profileDraft.Set("新档案")
+	a.profileErr.Set("")
+	a.profileDialog.Set(profileDialogNew)
 }
 
 func (a *App) beginSaveAsProfile() {
-	a.profileDialog = profileDialogSaveAs
-	a.profileDraft = a.profile + " 副本"
-	a.profileErr = ""
+	a.profileDraft.Set(a.profile.Peek() + " 副本")
+	a.profileErr.Set("")
+	a.profileDialog.Set(profileDialogSaveAs)
 }
 
 func (a *App) beginRenameProfile() {
-	a.profileDialog = profileDialogRename
-	a.profileDraft = a.profile
-	a.profileErr = ""
+	a.profileDraft.Set(a.profile.Peek())
+	a.profileErr.Set("")
+	a.profileDialog.Set(profileDialogRename)
 }
 
-func (a *App) profileDialogModal(c *ui.Context, t *ui.Theme) {
-	open := a.profileDialog != profileDialogNone
-	ui.Modal(c, &open, func() {
+func (a *App) profileDialogModal() {
+	ui.DialogFor(a.profileDialog, func(kind profileDialogKind, panel ui.Element) {
 		title := "新建档案"
 		verb := "创建"
-		switch a.profileDialog {
+		switch kind {
 		case profileDialogSaveAs:
 			title, verb = "另存为档案", "保存"
 		case profileDialogRename:
 			title, verb = "重命名档案", "重命名"
 		}
-		ui.Column(c).Width(380).Gap(14).Children(func() {
-			ui.Text(c, title).FontSize(15).Bold()
-			ui.Field(c, "档案名", func() {
-				ui.TextInput(c.Key("profile-name"), &a.profileDraft).AutoFocus().OnSubmit(a.commitProfileDialog)
-			}).Error(a.profileErr)
-			ui.Row(c).Gap(8).Children(func() {
-				ui.Spacer(c)
-				ui.Button(c.Key("profile-cancel"), "取消").MinWidth(80).OnClick(func() {
-					a.profileDialog = profileDialogNone
-				})
-				ui.PrimaryButton(c.Key("profile-ok"), verb).MinWidth(80).OnClick(a.commitProfileDialog)
+		panel.Label(title).Style(s.Width(380), s.Gap(14))
+		ui.Text(title).Style(s.FontSize(15), s.FontWeight(s.Bold))
+		ui.Field("档案名", func() {
+			ui.TextInput(a.profileDraft).
+				OnSubmit(a.commitProfileDialog).
+				Label("档案名").
+				AutoFocus()
+		}).Error(a.profileErr)
+		ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
+			ui.Button("取消").Style(s.MinWidth(80)).OnClick(func() {
+				a.profileDialog.Set(profileDialogNone)
 			})
+			ui.PrimaryButton(verb).Style(s.MinWidth(80)).OnClick(a.commitProfileDialog)
 		})
 	})
-	if !open {
-		a.profileDialog = profileDialogNone
-	}
-	_ = t
 }
 
 func (a *App) commitProfileDialog() {
-	name := strings.TrimSpace(a.profileDraft)
+	name := strings.TrimSpace(a.profileDraft.Peek())
 	if name == "" {
-		a.profileErr = "档案名不能为空"
+		a.profileErr.Set("档案名不能为空")
 		return
 	}
 	if a.store == nil {
 		return
 	}
-	switch a.profileDialog {
+	curProfile := a.profile.Peek()
+	switch a.profileDialog.Peek() {
 	case profileDialogNew:
 		created, err := a.store.CreateProfile(name, "")
 		if err != nil {
-			a.profileErr = err.Error()
+			a.profileErr.Set(err.Error())
 			return
 		}
 		a.reloadProfiles()
 		a.applyProfile(created)
 	case profileDialogSaveAs:
 		a.saveProfile()
-		created, err := a.store.CreateProfile(name, a.profile)
+		created, err := a.store.CreateProfile(name, curProfile)
 		if err != nil {
-			a.profileErr = err.Error()
+			a.profileErr.Set(err.Error())
 			return
 		}
 		a.reloadProfiles()
 		a.applyProfile(created)
 	case profileDialogRename:
-		if !a.store.RenameProfile(a.profile, name) {
-			a.profileErr = "重命名失败：档案不存在或名称重复"
+		if !a.store.RenameProfile(curProfile, name) {
+			a.profileErr.Set("重命名失败：档案不存在或名称重复")
 			return
 		}
 		active := a.store.ActiveName()
-		a.profile = active
-		a.profileChoice = active
+		a.profile.Set(active)
 		a.reloadProfiles()
 	}
-	a.profileDialog = profileDialogNone
+	a.profileDialog.Set(profileDialogNone)
 }
 
 func (a *App) askDeleteProfile() {
-	if len(a.profiles) <= 1 {
+	if len(a.profiles.Peek()) <= 1 {
 		a.logf("至少保留一个档案", "warn")
 		return
 	}
-	a.confirm = confirmDeleteProfile
-	a.pendingProfile = a.profile
-	a.confirmText = fmt.Sprintf("确定删除档案「%s」吗？此操作不可撤销。", a.profile)
+	cur := a.profile.Peek()
+	a.confirm.Set(confirmDeleteProfile)
+	a.pendingProfile = cur
+	a.confirmTitle.Set("删除配置档案")
+	a.confirmText.Set(fmt.Sprintf("确定删除档案「%s」吗？此操作不可撤销。", cur))
+	a.confirmOpen.Set(true)
 }
 
 func (a *App) importProfile() {
@@ -439,7 +560,7 @@ func (a *App) importProfile() {
 
 func (a *App) exportProfile() {
 	a.saveProfile()
-	profile := a.profile
+	profile := a.profile.Peek()
 	go func() {
 		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
 			Title:       "导出配置档案",
@@ -460,88 +581,87 @@ func (a *App) exportProfile() {
 // ---- device form ----------------------------------------------------------
 
 func (a *App) beginAddDevice() {
-	a.deviceForm = true
 	a.editingDevice = -1
-	a.deviceErr = ""
-	a.draftName = fmt.Sprintf("NVR%d", len(a.devices)+1)
-	a.draftIP = ""
-	a.draftPort = "80"
-	a.draftUser = "admin"
-	a.draftPass = ""
-	a.draftSSL = false
+	a.deviceErr.Set("")
+	a.draftName.Set(fmt.Sprintf("NVR%d", len(a.devices.Peek())+1))
+	a.draftIP.Set("")
+	a.draftPort.Set("80")
+	a.draftUser.Set("admin")
+	a.draftPass.Set("")
+	a.draftSSL.Set(false)
+	a.deviceDialogOpen.Set(true)
 }
 
 func (a *App) beginEditDevice(i int) {
-	if i < 0 || i >= len(a.devices) {
+	devs := a.devices.Peek()
+	if i < 0 || i >= len(devs) {
 		return
 	}
-	d := a.devices[i]
-	a.deviceForm = true
+	d := devs[i]
 	a.editingDevice = i
-	a.deviceErr = ""
-	a.draftName = d.Name
-	a.draftIP = d.IP
-	a.draftPort = strconv.Itoa(d.Port)
+	a.deviceErr.Set("")
+	a.draftName.Set(d.Name)
+	a.draftIP.Set(d.IP)
 	if d.Port == 0 {
-		a.draftPort = "80"
+		a.draftPort.Set("80")
+	} else {
+		a.draftPort.Set(strconv.Itoa(d.Port))
 	}
-	a.draftUser = d.Username
-	if a.draftUser == "" {
-		a.draftUser = "admin"
+	if d.Username == "" {
+		a.draftUser.Set("admin")
+	} else {
+		a.draftUser.Set(d.Username)
 	}
-	a.draftPass = d.Password
-	a.draftSSL = d.SSL
+	a.draftPass.Set(d.Password)
+	a.draftSSL.Set(d.SSL)
+	a.deviceDialogOpen.Set(true)
 }
 
-func (a *App) deviceFormModal(c *ui.Context, t *ui.Theme) {
-	if !a.deviceForm {
-		return
-	}
-	open := true
-	ui.Modal(c, &open, func() {
+func (a *App) deviceFormModal() {
+	ui.Dialog(a.deviceDialogOpen, func(panel ui.Element) {
 		title := "添加设备"
 		verb := "添加"
 		if a.editingDevice >= 0 {
 			title, verb = "编辑设备", "保存"
 		}
-		ui.Column(c).Width(430).Gap(14).Children(func() {
-			ui.Text(c, title).FontSize(15).Bold()
-			ui.Form(c, func() {
-				ui.Field(c, "名称", func() {
-					ui.TextInput(c.Key("dev-name"), &a.draftName).Placeholder("例如 NVR-A").OnSubmit(a.commitDeviceForm)
-				})
-				ui.Field(c, "IP 地址", func() {
-					ui.TextInput(c.Key("dev-ip"), &a.draftIP).Placeholder("192.168.1.64 或域名").AutoFocus().OnSubmit(a.commitDeviceForm)
-				})
-				ui.Field(c, "端口", func() {
-					ui.TextInput(c.Key("dev-port"), &a.draftPort).Placeholder("80").OnSubmit(a.commitDeviceForm)
-				})
-				ui.Field(c, "用户名", func() {
-					ui.TextInput(c.Key("dev-user"), &a.draftUser).Placeholder("admin").OnSubmit(a.commitDeviceForm)
-				})
-				ui.Field(c, "密码", func() {
-					ui.TextInput(c.Key("dev-pass"), &a.draftPass).Password().OnSubmit(a.commitDeviceForm)
-				})
-				sslBtn := ui.Toggle(c.Key("dev-ssl"), &a.draftSSL, "使用 HTTPS")
-				if a.draftSSL {
-					sslBtn.Background(t.Accent).TextColor(t.AccentText).Border(1, t.Accent)
-				} else {
-					sslBtn.Border(1, t.Border)
-				}
+		panel.Label(title).Style(s.Width(430), s.Gap(14))
+		ui.Text(title).Style(s.FontSize(15), s.FontWeight(s.Bold))
+		ui.Form(func() {
+			ui.Field("名称", func() {
+				ui.TextInput(a.draftName).Placeholder("例如 NVR-A").OnSubmit(a.commitDeviceForm).Label("名称")
 			})
-			if a.deviceErr != "" {
-				ui.Text(c, a.deviceErr).FontSize(11).TextColor(t.Danger)
-			}
-			ui.Row(c).Gap(8).Children(func() {
-				ui.Spacer(c)
-				ui.Button(c.Key("dev-cancel"), "取消").MinWidth(80).OnClick(func() { a.deviceForm = false })
-				ui.PrimaryButton(c.Key("dev-ok"), verb).MinWidth(80).OnClick(a.commitDeviceForm)
+			ui.Field("IP 地址", func() {
+				ui.TextInput(a.draftIP).Placeholder("192.168.1.64 或域名").OnSubmit(a.commitDeviceForm).Label("IP 地址").AutoFocus()
+			})
+			ui.Field("端口", func() {
+				ui.TextInput(a.draftPort).Placeholder("80").OnSubmit(a.commitDeviceForm).Label("端口")
+			})
+			ui.Field("用户名", func() {
+				ui.TextInput(a.draftUser).Placeholder("admin").OnSubmit(a.commitDeviceForm).Label("用户名")
+			})
+			ui.Field("密码", func() {
+				ui.TextInput(a.draftPass).Password(true).OnSubmit(a.commitDeviceForm).Label("密码")
+			})
+			ui.Field("", func() {
+				ui.Toggle(a.draftSSL, "使用 HTTPS").Style(
+					s.BorderWidth(1),
+					s.BorderColor(s.Palette.Border),
+					s.Checked(s.Of(
+						s.Background(s.Palette.Accent),
+						s.TextColor(s.Palette.AccentText),
+						s.BorderColor(s.Palette.Accent),
+					)),
+				)
 			})
 		})
+		ui.Show(func() bool { return a.deviceErr.Get() != "" }, func() {
+			ui.Text(a.deviceErr).Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
+		})
+		ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
+			ui.Button("取消").Style(s.MinWidth(80)).OnClick(func() { a.deviceDialogOpen.Set(false) })
+			ui.PrimaryButton(verb).Style(s.MinWidth(80)).OnClick(a.commitDeviceForm)
+		})
 	})
-	if !open {
-		a.deviceForm = false
-	}
 }
 
 func isValidHost(host string) bool {
@@ -573,112 +693,104 @@ func isValidHost(host string) bool {
 }
 
 func (a *App) commitDeviceForm() {
-	ip := strings.TrimSpace(a.draftIP)
+	ip := strings.TrimSpace(a.draftIP.Peek())
 	if ip == "" {
-		a.deviceErr = "IP 地址不能为空"
+		a.deviceErr.Set("IP 地址不能为空")
 		return
 	}
 	if !isValidHost(ip) {
-		a.deviceErr = "IP 或域名格式不正确"
+		a.deviceErr.Set("IP 或域名格式不正确")
 		return
 	}
-	port, err := strconv.Atoi(strings.TrimSpace(a.draftPort))
+	port, err := strconv.Atoi(strings.TrimSpace(a.draftPort.Peek()))
 	if err != nil || port < 1 || port > 65535 {
-		a.deviceErr = "端口必须是 1–65535 之间的数字"
+		a.deviceErr.Set("端口必须是 1–65535 之间的数字")
 		return
 	}
-	user := strings.TrimSpace(a.draftUser)
+	user := strings.TrimSpace(a.draftUser.Peek())
 	if user == "" {
 		user = "admin"
 	}
 	d := model.Device{
-		Name:     strings.TrimSpace(a.draftName),
+		Name:     strings.TrimSpace(a.draftName.Peek()),
 		IP:       ip,
 		Port:     port,
 		Username: user,
-		Password: a.draftPass,
-		SSL:      a.draftSSL,
+		Password: a.draftPass.Peek(),
+		SSL:      a.draftSSL.Peek(),
 	}
 	if strings.ContainsAny(d.Name, "\r\n\x00") || strings.ContainsAny(d.Username, "\r\n\x00") {
-		a.deviceErr = "设备名称或用户名包含非法控制字符"
+		a.deviceErr.Set("设备名称或用户名包含非法控制字符")
 		return
 	}
-	editing := a.editingDevice >= 0 && a.editingDevice < len(a.devices)
-	targetIdx := len(a.devices)
+	devs := slices.Clone(a.devices.Peek())
+	editing := a.editingDevice >= 0 && a.editingDevice < len(devs)
+	targetIdx := len(devs)
 	if editing {
 		targetIdx = a.editingDevice
 	}
 	wantName := deviceName(d, targetIdx)
-	for i, existing := range a.devices {
+	for i, existing := range devs {
 		if editing && i == a.editingDevice {
 			continue
 		}
 		if deviceName(existing, i) == wantName {
-			a.deviceErr = "已存在同名设备，请使用不同的设备名称"
+			a.deviceErr.Set("已存在同名设备，请使用不同的设备名称")
 			return
 		}
 	}
+	var selIdx int
 	if editing {
-		a.devices[a.editingDevice] = d
-		a.selectedDev = a.editingDevice
+		devs[a.editingDevice] = d
+		selIdx = a.editingDevice
 	} else {
-		a.devices = append(a.devices, d)
-		a.selectedDev = len(a.devices) - 1
+		devs = append(devs, d)
+		selIdx = len(devs) - 1
 	}
-	a.deviceErr = ""
-	a.deviceForm = false
-	a.target = deviceName(d, a.selectedDev)
+	a.devices.Set(devs)
+	a.selectedDev.Set(selIdx)
+	a.deviceErr.Set("")
+	a.deviceDialogOpen.Set(false)
+	a.target.Set(deviceName(d, selIdx))
 	a.rebuildTargets()
-	if a.deviceList.Selected != nil {
-		*a.deviceList.Selected = a.selectedDev
-	}
 	a.saveProfile()
-	a.logf("设备已保存："+deviceName(d, a.selectedDev), "ok")
+	a.logf("设备已保存："+deviceName(d, selIdx), "ok")
 }
 
 func (a *App) askDeleteDevice(i int) {
-	if i < 0 || i >= len(a.devices) {
+	devs := a.devices.Peek()
+	if i < 0 || i >= len(devs) {
 		return
 	}
-	a.confirm = confirmDeleteDevice
+	a.confirm.Set(confirmDeleteDevice)
 	a.pendingDevice = i
-	name := deviceName(a.devices[i], i)
-	a.confirmText = fmt.Sprintf("确定删除设备「%s」吗？", name)
+	name := deviceName(devs[i], i)
+	a.confirmTitle.Set("删除设备")
+	a.confirmText.Set(fmt.Sprintf("确定删除设备「%s」吗？", name))
+	a.confirmOpen.Set(true)
 }
 
-func (a *App) confirmModal(c *ui.Context, t *ui.Theme) {
-	if a.confirm == confirmNone {
-		return
-	}
-	open := true
-	ui.Modal(c, &open, func() {
-		ui.Column(c).Width(380).Gap(14).Children(func() {
-			ui.Text(c, "请确认").FontSize(15).Bold()
-			ui.Text(c, a.confirmText).FontSize(12).TextColor(t.TextMuted)
-			ui.Row(c).Gap(8).Children(func() {
-				ui.Spacer(c)
-				ui.Button(c.Key("confirm-cancel"), "取消").MinWidth(80).OnClick(func() { a.confirm = confirmNone })
-				ui.PrimaryButton(c.Key("confirm-ok"), "删除").MinWidth(80).OnClick(a.commitConfirm)
-			})
-		})
-	})
-	if !open {
-		a.confirm = confirmNone
-	}
+func (a *App) confirmModal() {
+	ui.AlertDialog(
+		a.confirmOpen,
+		a.confirmTitle,
+		a.confirmText,
+		ui.AlertButton{Label: "取消", OnClick: func() { a.confirm.Set(confirmNone) }},
+		ui.AlertButton{Label: "删除", Destructive: true, OnClick: a.commitConfirm},
+	)
 }
 
 func (a *App) commitConfirm() {
-	switch a.confirm {
+	switch a.confirm.Peek() {
 	case confirmDeleteDevice:
 		i := a.pendingDevice
-		if i >= 0 && i < len(a.devices) {
-			name := deviceName(a.devices[i], i)
-			a.devices = append(a.devices[:i], a.devices[i+1:]...)
-			a.selectedDev = -1
-			a.target = allDevices
-			if a.deviceList.Selected != nil {
-				*a.deviceList.Selected = -1
-			}
+		devs := slices.Clone(a.devices.Peek())
+		if i >= 0 && i < len(devs) {
+			name := deviceName(devs[i], i)
+			devs = append(devs[:i], devs[i+1:]...)
+			a.devices.Set(devs)
+			a.selectedDev.Set(-1)
+			a.target.Set(allDevices)
 			a.rebuildTargets()
 			a.saveProfile()
 			a.logf("已删除设备："+name, "warn")
@@ -691,109 +803,90 @@ func (a *App) commitConfirm() {
 			a.logf("已删除档案："+name, "warn")
 		}
 	}
-	a.confirm = confirmNone
+	a.confirm.Set(confirmNone)
 }
 
 // ---- history --------------------------------------------------------------
 
-func (a *App) historyModal(c *ui.Context, t *ui.Theme) {
-	if !a.historyOpen {
-		return
-	}
-	open := true
-	ui.Modal(c, &open, func() {
-		ui.Column(c).Width(720).Height(520).Gap(12).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "历史报告").FontSize(15).Bold()
-				ui.Spacer(c)
-				ui.Button(c.Key("history-refresh"), "刷新").FontSize(11).OnClick(func() {
-					a.historyList = nil
-					a.historySel = -1
-					if a.historyListState.Selected != nil {
-						*a.historyListState.Selected = -1
-					}
-					if list, err := history.ListReports(); err == nil {
-						a.historyList = list
-					}
-				})
-				ui.Button(c.Key("history-close"), "关闭").FontSize(11).OnClick(func() { a.historyOpen = false })
-			})
-			if len(a.historyList) == 0 {
-				ui.Text(c, "暂无历史报告").FontSize(12).TextColor(t.TextMuted)
-				return
-			}
-			if a.historyListState.Selected != nil {
-				if idx := *a.historyListState.Selected; idx >= 0 && idx < len(a.historyList) {
-					a.historySel = idx
+func (a *App) historyModal() {
+	ui.Dialog(a.historyOpen, func(panel ui.Element) {
+		panel.Label("历史报告").Style(s.Width(720), s.Height(520), s.Gap(12))
+		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+			ui.Text("历史报告").Style(s.FontSize(15), s.FontWeight(s.Bold))
+			ui.Spacer()
+			ui.Button("刷新").Style(s.FontSize(11)).OnClick(func() {
+				a.historySelPath.Set("")
+				if list, err := history.ListReports(); err == nil {
+					a.historyList.Set(list)
+				} else {
+					a.historyList.Set(nil)
 				}
-			}
-			ui.List(c, &a.historyListState, len(a.historyList), func(i int) {
-				meta := a.historyList[i]
-				row := ui.Column(c).Key("hist-"+meta.Path).Padding(6, 10).Gap(2).Radius(6)
-				if i == a.historySel {
-					row.Background(t.SurfacePressed)
-				}
-				row.OnClick(func() { a.historySel = i })
-				row.ContextMenu(func(m *ui.Menu) {
-					if m.Item("查看").Chosen() {
-						a.loadHistory(i)
-					}
-					if m.Item("导出 CSV…").Chosen() {
-						a.exportHistoryCSV(i)
-					}
-				})
-				row.Children(func() {
-					ui.Row(c).Gap(8).Children(func() {
-						ui.Text(c, meta.DeviceName).FontSize(12).Bold().SingleLine()
-						ui.Text(c, meta.Health).FontSize(11).TextColor(statusColor(t, meta.Health))
-						ui.Spacer(c)
-						ui.Text(c, meta.ModTime.Format("2006-01-02 15:04")).FontSize(10).TextColor(t.TextMuted)
-					})
-					ui.Text(c, fmt.Sprintf("%s · %d 路", meta.IP, meta.Channels)).FontSize(10).TextColor(t.TextMuted)
-				})
-			}).Grow(1).Label("历史报告")
-			ui.Row(c).Gap(8).Children(func() {
-				ui.Spacer(c)
-				ui.Button(c.Key("history-view"), "查看").MinWidth(80).
-					Disabled(a.historySel < 0).OnClick(func() { a.loadHistory(a.historySel) })
-				ui.Button(c.Key("history-export"), "导出 CSV…").MinWidth(90).
-					Disabled(a.historySel < 0).OnClick(func() { a.exportHistoryCSV(a.historySel) })
 			})
+			ui.Button("关闭").Style(s.FontSize(11)).OnClick(func() { a.historyOpen.Set(false) })
+		})
+
+		ui.List(a.historyList, func(meta history.ReportMeta) string { return meta.Path }, func(meta history.ReportMeta, r ui.ListRow) {
+			r.Element().ContextMenu(func(m *ui.Menu) {
+				m.Item("查看").OnClick(func() { a.loadHistoryByPath(meta.Path) })
+				m.Item("导出 CSV…").OnClick(func() { a.exportHistoryCSVByPath(meta.Path) })
+			})
+			ui.Column().Style(s.Padding(6, 10), s.Gap(2), s.Width(s.Fill)).Children(func() {
+				ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+					ui.Text(meta.DeviceName).Style(s.FontSize(12), s.FontWeight(s.Bold), s.SingleLine(true))
+					ui.Text(meta.Health).Style(s.FontSize(11), s.TextColor(statusColor(meta.Health)))
+					ui.Spacer()
+					ui.Text(meta.ModTime.Format("2006-01-02 15:04")).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+				})
+				ui.Text(fmt.Sprintf("%s · %d 路", meta.IP, meta.Channels)).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+			})
+		}).Select(a.historySelPath).
+			RowLabel(func(meta history.ReportMeta) string { return meta.DeviceName }).
+			OnActivate(func(meta history.ReportMeta) { a.loadHistoryByPath(meta.Path) }).
+			Label("历史报告").
+			Style(s.Grow(1)).
+			Children(func() {
+				ui.Text("暂无历史报告").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			})
+
+		ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
+			ui.Button("查看").
+				Disabled(func() bool { return a.historySelPath.Get() == "" }).
+				Style(s.MinWidth(80)).
+				OnClick(func() { a.loadHistoryByPath(a.historySelPath.Peek()) })
+			ui.Button("导出 CSV…").
+				Disabled(func() bool { return a.historySelPath.Get() == "" }).
+				Style(s.MinWidth(90)).
+				OnClick(func() { a.exportHistoryCSVByPath(a.historySelPath.Peek()) })
 		})
 	})
-	if !open {
-		a.historyOpen = false
-	}
 }
 
-func (a *App) loadHistory(i int) {
-	if i < 0 || i >= len(a.historyList) {
+func (a *App) loadHistoryByPath(path string) {
+	if path == "" {
 		return
 	}
-	rep, err := history.LoadReport(a.historyList[i].Path)
+	rep, err := history.LoadReport(path)
 	if err != nil || rep == nil {
 		a.logf("读取历史报告失败", "error")
 		return
 	}
 	a.scanSeq++
-	a.report = rep
-	a.reports = []model.Report{*rep}
-	a.resultDevice = reportChoiceLabel(*rep, a.reports)
-	a.diff = nil
-	a.diffs = map[string]*history.Diff{}
-	a.selectedRow = -1
-	if a.table.Selected != nil {
-		*a.table.Selected = -1
-	}
-	a.historyOpen = false
+	reps := []model.Report{*rep}
+	a.report.Set(rep)
+	a.reports.Set(reps)
+	a.resultDevice.Set(reportChoiceLabel(*rep, reps))
+	a.diff.Set(nil)
+	a.diffs.Set(map[string]*history.Diff{})
+	a.selectedRecKey.Set("")
+	a.historyOpen.Set(false)
 	a.logf("已加载历史报告："+rep.DeviceName, "ok")
 }
 
-func (a *App) exportHistoryCSV(i int) {
-	if i < 0 || i >= len(a.historyList) {
+func (a *App) exportHistoryCSVByPath(path string) {
+	if path == "" {
 		return
 	}
-	rep, err := history.LoadReport(a.historyList[i].Path)
+	rep, err := history.LoadReport(path)
 	if err != nil || rep == nil {
 		a.logf("读取历史报告失败", "error")
 		return
@@ -804,17 +897,18 @@ func (a *App) exportHistoryCSV(i int) {
 // ---- export ---------------------------------------------------------------
 
 func (a *App) exportCurrentCSV() {
-	if a.report == nil {
+	rep := a.report.Peek()
+	if rep == nil {
 		return
 	}
-	a.exportReportCSV(a.report, a.report.DeviceName+"-"+a.report.IP+".csv")
+	a.exportReportCSV(rep, rep.DeviceName+"-"+rep.IP+".csv")
 }
 
 func (a *App) exportCurrentTXT() {
-	if a.report == nil {
+	rep := a.report.Peek()
+	if rep == nil {
 		return
 	}
-	rep := a.report
 	go func() {
 		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
 			Title:       "导出 TXT 报告",

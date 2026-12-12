@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"nvrstatus/internal/config"
@@ -26,6 +29,7 @@ import (
 
 // logLine is one line of the scan log.
 type logLine struct {
+	ID    int
 	Text  string
 	Level string // info | step | ok | warn | error
 }
@@ -38,19 +42,6 @@ const (
 	profileDialogSaveAs
 	profileDialogRename
 )
-
-// numberFieldState is a numeric setting with its own text buffer and focus
-// handle, used by the custom number field with in-field steppers.
-type numberFieldState struct {
-	Value  float64
-	Text   string
-	Handle ui.Handle
-}
-
-func (n *numberFieldState) set(v float64) {
-	n.Value = v
-	n.Text = formatSettingNumber(v, 1)
-}
 
 type confirmKind int
 
@@ -69,132 +60,188 @@ type Settings struct {
 	LastTarget   string             `json:"last_target,omitempty"`
 }
 
-// App is the window state; the view is rebuilt from it every frame.
+// App is the retained, signal-driven window state.
 type App struct {
 	win     *mygo.Window
 	postFn  func(func()) // optional test hook to simulate async UI dispatch
+	ctxMu   sync.Mutex
+	uiCtx   *ui.Context
 	stateMu sync.Mutex
 	runner  *scan.Runner
 	store   *config.Store
 
-	startupErr string
+	startupErr *ui.Signal[string]
 	settings   Settings
 
 	ffmpegOnce sync.Once
 	ffmpegOK   bool
 
 	// profiles
-	profiles      []string
-	profile       string
-	profileChoice string
+	profiles *ui.Signal[[]string]
+	profile  *ui.Signal[string]
 
 	// devices
-	devices       []model.Device
-	target        string
-	selectedDev   int
-	deviceList    ui.ListState
-	deviceForm    bool
-	editingDevice int
-	draftName     string
-	draftIP       string
-	draftPort     string
-	draftUser     string
-	draftPass     string
-	draftSSL      bool
-	deviceErr     string
+	devices          *ui.Signal[[]model.Device]
+	target           *ui.Signal[string]
+	selectedDev      *ui.Signal[int]
+	deviceDialogOpen *ui.Signal[bool]
+	editingDevice    int
+	draftName        *ui.Signal[string]
+	draftIP          *ui.Signal[string]
+	draftPort        *ui.Signal[string]
+	draftUser        *ui.Signal[string]
+	draftPass        *ui.Signal[string]
+	draftSSL         *ui.Signal[bool]
+	deviceErr        *ui.Signal[string]
 
 	// scan form
-	opt           model.ScanOptions
-	lookbackValue numberFieldState
-	lookbackUnit  string
-	workers       numberFieldState
-	deviceWorkers numberFieldState
-	avSeconds     numberFieldState
-	avWorkers     numberFieldState
-	avLimit       numberFieldState
-	silenceDB     numberFieldState
-	busyStart     numberFieldState
-	busyEnd       numberFieldState
-	busyDaysAgo   numberFieldState
-	saveRoot      string
-	settingsOpen  bool
+	lookbackValue *ui.Signal[float64]
+	lookbackUnit  *ui.Signal[string]
+	workers       *ui.Signal[float64]
+	deviceWorkers *ui.Signal[float64]
+	noSearch      *ui.Signal[bool]
+	modeSeg       *ui.Signal[int] // 0 = 快速巡检, 1 = 深度巡检
+	avSeconds     *ui.Signal[float64]
+	avWorkers     *ui.Signal[float64]
+	avLimit       *ui.Signal[float64]
+	silenceDB     *ui.Signal[float64]
+	busyStart     *ui.Signal[float64]
+	busyEnd       *ui.Signal[float64]
+	busyDaysAgo   *ui.Signal[float64]
+	avSave        *ui.Signal[bool]
+	saveRoot      *ui.Signal[string]
+	settingsOpen  *ui.Signal[bool]
 
 	// scanning
-	scanning      bool
-	singleCheck   bool
-	cancelScan    context.CancelFunc
-	currentNVR    *scan.NVR
-	progress      float64
-	progressLabel string
-	scanDone      chan struct{}
+	scanning       *ui.Signal[bool]
+	singleCheck    *ui.Signal[bool]
+	cancelScan     context.CancelFunc
+	currentNVR     *scan.NVR
+	progress       *ui.Signal[float64]
+	progressLabel  *ui.Signal[string]
+	scanDone       chan struct{}
 	// scanSeq increments per scan so a late background diff from an older run
 	// cannot overwrite the current one.
 	scanSeq     int
-	logs        []logLine
-	logExpanded bool
+	logs        *ui.Signal[[]logLine]
+	nextLogID   int
+	logExpanded *ui.Signal[bool]
 	logMu       sync.Mutex
-	// logScroll follows the end of the log unless the user scrolled up from
-	// it; see logSection.
-	logScroll ui.ScrollState
+	logList     *ui.ListElement[logLine, int]
 
 	// results
-	report        *model.Report
-	reports       []model.Report
-	resultDevice  string
-	diff          *history.Diff
-	diffs         map[string]*history.Diff
-	selectedRow   int
-	table         ui.ListState
-	onlyProblem   bool
-	channelFilter string
-	detailOpen    bool
-	detailRecord  model.Record
-	warnExpanded  bool
+	reports        *ui.Signal[[]model.Report]
+	report         *ui.Signal[*model.Report]
+	resultDevice   *ui.Signal[string]
+	diffs          *ui.Signal[map[string]*history.Diff]
+	diff           *ui.Signal[*history.Diff]
+	selectedRecKey *ui.Signal[string]
+	tableSort      *ui.Signal[ui.SortOrder]
+	tableLayout    *ui.Signal[ui.TableLayout]
+	onlyProblem    *ui.Signal[bool]
+	channelFilter  *ui.Signal[string]
+	detailRec      *ui.Signal[*model.Record]
+	warnExpanded   *ui.Signal[bool]
 
 	// history
-	lastHealth       map[string]string // device IP -> last scan verdict
-	historyOpen      bool
-	historyList      []history.ReportMeta
-	historyListState ui.ListState
-	historySel       int
+	lastHealth     *ui.Signal[map[string]string]
+	historyOpen    *ui.Signal[bool]
+	historyList    *ui.Signal[[]history.ReportMeta]
+	historySelPath *ui.Signal[string]
 
 	// profile dialog / confirmation
-	profileDialog     profileDialogKind
-	profileDraft      string
-	profileErr        string
-	confirm           confirmKind
-	confirmText       string
-	pendingDevice     int
-	pendingProfile    string
-	themeMode         string
-	sideWidth         float32
+	profileDialog  *ui.Signal[profileDialogKind]
+	profileDraft   *ui.Signal[string]
+	profileErr     *ui.Signal[string]
+	confirm        *ui.Signal[confirmKind]
+	confirmOpen    *ui.Signal[bool]
+	confirmTitle   *ui.Signal[string]
+	confirmText    *ui.Signal[string]
+	pendingDevice  int
+	pendingProfile string
+	themeMode      *ui.Signal[string]
+	sideWidth      *ui.Signal[float32]
+
 	lastProgressNanos atomic.Int64
 }
 
 // New loads profiles and settings and returns the app state.
 func New() *App {
+	def := model.DefaultScanOptions()
 	a := &App{
-		selectedDev:      -1,
+		startupErr:       ui.NewSignal(""),
+		profiles:         ui.NewSignalFunc([]string(nil), nil),
+		profile:          ui.NewSignal(""),
+		devices:          ui.NewSignalFunc([]model.Device(nil), nil),
+		target:           ui.NewSignal(allDevices),
+		selectedDev:      ui.NewSignal(-1),
+		deviceDialogOpen: ui.NewSignal(false),
 		editingDevice:    -1,
-		selectedRow:      -1,
-		historySel:       -1,
-		themeMode:        "跟随系统",
-		sideWidth:        340,
-		logExpanded:      true,
-		target:           allDevices,
-		lastHealth:       map[string]string{},
-		diffs:            map[string]*history.Diff{},
-		table:            ui.ListState{Selected: new(int)},
-		deviceList:       ui.ListState{Selected: new(int)},
-		historyListState: ui.ListState{Selected: new(int)},
+		draftName:        ui.NewSignal(""),
+		draftIP:          ui.NewSignal(""),
+		draftPort:        ui.NewSignal("80"),
+		draftUser:        ui.NewSignal("admin"),
+		draftPass:        ui.NewSignal(""),
+		draftSSL:         ui.NewSignal(false),
+		deviceErr:        ui.NewSignal(""),
+
+		lookbackValue: ui.NewSignal(float64(def.Lookback)),
+		lookbackUnit:  ui.NewSignal("分钟"),
+		workers:       ui.NewSignal(float64(def.Workers)),
+		deviceWorkers: ui.NewSignal(float64(max(def.DeviceWorkers, 2))),
+		noSearch:      ui.NewSignal(def.NoSearch),
+		modeSeg:       ui.NewSignal(0),
+		avSeconds:     ui.NewSignal(float64(def.AVSeconds)),
+		avWorkers:     ui.NewSignal(float64(def.AVWorkers)),
+		avLimit:       ui.NewSignal(float64(def.AVLimit)),
+		silenceDB:     ui.NewSignal(def.SilenceDB),
+		busyStart:     ui.NewSignal(float64(def.BusyStart)),
+		busyEnd:       ui.NewSignal(float64(def.BusyEnd)),
+		busyDaysAgo:   ui.NewSignal(float64(def.BusyDaysAgo)),
+		avSave:        ui.NewSignal(def.AVSave),
+		saveRoot:      ui.NewSignal(def.AVSaveRoot),
+		settingsOpen:  ui.NewSignal(false),
+
+		scanning:       ui.NewSignal(false),
+		singleCheck:    ui.NewSignal(false),
+		progress:       ui.NewSignal(0.0),
+		progressLabel:  ui.NewSignal(""),
+		logs:           ui.NewSignalFunc([]logLine(nil), nil),
+		logExpanded:    ui.NewSignal(true),
+
+		reports:        ui.NewSignalFunc([]model.Report(nil), nil),
+		report:         ui.NewSignalFunc[*model.Report](nil, nil),
+		resultDevice:   ui.NewSignal(""),
+		diffs:          ui.NewSignalFunc(map[string]*history.Diff{}, nil),
+		diff:           ui.NewSignalFunc[*history.Diff](nil, nil),
+		selectedRecKey: ui.NewSignal(""),
+		tableSort:      ui.NewSignal(ui.SortOrder{}),
+		tableLayout:    ui.NewSignalFunc(ui.TableLayout{}, ui.TableLayout.Equal),
+		onlyProblem:    ui.NewSignal(false),
+		channelFilter:  ui.NewSignal(""),
+		detailRec:      ui.NewSignalFunc[*model.Record](nil, nil),
+		warnExpanded:   ui.NewSignal(false),
+
+		lastHealth:     ui.NewSignalFunc(map[string]string{}, nil),
+		historyOpen:    ui.NewSignal(false),
+		historyList:    ui.NewSignalFunc([]history.ReportMeta(nil), nil),
+		historySelPath: ui.NewSignal(""),
+
+		profileDialog: ui.NewSignal(profileDialogNone),
+		profileDraft:  ui.NewSignal(""),
+		profileErr:    ui.NewSignal(""),
+		confirm:       ui.NewSignal(confirmNone),
+		confirmOpen:   ui.NewSignal(false),
+		confirmTitle:  ui.NewSignal("请确认"),
+		confirmText:   ui.NewSignal(""),
+		pendingDevice: -1,
+		themeMode:     ui.NewSignal("跟随系统"),
+		sideWidth:     ui.NewSignal[float32](340),
 	}
-	*a.table.Selected = -1
-	*a.deviceList.Selected = -1
-	*a.historyListState.Selected = -1
 	a.loadSettings()
 	a.store = config.New("")
 	if err := a.store.Load(); err != nil {
-		a.startupErr = "读取配置失败: " + err.Error()
+		a.startupErr.Set("读取配置失败: " + err.Error())
 	}
 	a.reloadProfiles()
 	name := ""
@@ -212,108 +259,153 @@ func New() *App {
 // SetWindow is called by main once the window exists.
 func (a *App) SetWindow(w *mygo.Window) { a.win = w }
 
-const allDevices = "全部设备"
-
-// View builds one frame.
-func (a *App) View(c *ui.Context) {
-	a.stateMu.Lock()
-	defer a.stateMu.Unlock()
-	if !a.scanning && !a.singleCheck && c.Shortcut(ui.Cmd, ui.KeyR) {
-		a.startScan()
-	}
-	switch a.themeMode {
-	case "浅色":
-		c.SetTheme(ui.LightTheme())
-	case "深色":
-		c.SetTheme(ui.DarkTheme())
-	}
-	t := c.Theme()
-	if t == nil {
-		t = ui.LightTheme()
-	}
-	ui.Column(c).Fill().Background(t.Background).Children(func() {
-		if a.startupErr != "" {
-			ui.Row(c).Padding(10, 14).Background(t.Warning).Children(func() {
-				ui.Text(c, a.startupErr).FontSize(12)
-				ui.Spacer(c)
-				if ui.Button(c, "知道了").Clicked() {
-					a.startupErr = ""
-				}
-			})
-		}
-		ui.Split(c, &a.sideWidth, func() {
-			a.sidebar(c, t)
-		}, func() {
-			a.content(c, t)
-		}).Grow(1)
-	})
-	a.dialogs(c, t)
+func (a *App) setUIContext(c *ui.Context) {
+	a.ctxMu.Lock()
+	a.uiCtx = c
+	a.ctxMu.Unlock()
 }
 
-// sidebar is implemented in sidebar.go.
-// content is implemented in results.go.
+func (a *App) clearUIContext(c *ui.Context) {
+	a.ctxMu.Lock()
+	if a.uiCtx == c {
+		a.uiCtx = nil
+	}
+	a.ctxMu.Unlock()
+}
 
-// options converts the form values into scan options.
+func (a *App) getUIContext() *ui.Context {
+	a.ctxMu.Lock()
+	defer a.ctxMu.Unlock()
+	return a.uiCtx
+}
+
+const allDevices = "全部设备"
+
+// View mounts the retained 1.0 UI once when the window or tester opens.
+func (a *App) View() {
+	c := ui.Current()
+	a.setUIContext(c)
+	ui.OnCleanup(func() { a.clearUIContext(c) })
+
+	ui.Shortcut(ui.Cmd, ui.KeyR, func() {
+		if !a.scanning.Peek() && !a.singleCheck.Peek() {
+			a.startScan()
+		}
+	})
+
+	ui.Effect(func() {
+		switch a.themeMode.Get() {
+		case "浅色":
+			c.SetTheme(ui.LightTheme())
+		case "深色":
+			c.SetTheme(ui.DarkTheme())
+		default:
+			c.SetTheme(nil)
+		}
+	})
+
+	settingsFirstRun := true
+	ui.Effect(func() {
+		_ = a.themeMode.Get()
+		_ = a.tableLayout.Get()
+		_ = a.sideWidth.Get()
+		if settingsFirstRun {
+			settingsFirstRun = false
+			return
+		}
+		a.saveSettings()
+	})
+
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background)).Children(func() {
+		ui.Show(func() bool { return a.startupErr.Get() != "" }, func() {
+			ui.Row().Style(
+				s.Padding(10, 14),
+				s.Align(s.Center),
+				s.Background(s.Palette.Warning.Alpha(0.16)),
+			).Children(func() {
+				ui.Text(a.startupErr).Style(s.FontSize(12), s.Grow(1))
+				ui.Button("知道了").OnClick(func() { a.startupErr.Set("") })
+			})
+		})
+		ui.Split(a.sideWidth, a.sidebar, a.content).
+			Limits(ui.SplitLimits{FirstMin: 240, FirstMax: 480}).
+			Reset(340).
+			Style(s.Grow(1), s.Width(s.Fill), s.Height(s.Fill))
+	})
+
+	a.dialogs()
+}
+
+// options converts the form signal values into scan options.
 func (a *App) options() model.ScanOptions {
 	o := model.DefaultScanOptions()
-	o.Lookback = lookbackMinutes(a.lookbackValue.Value, a.lookbackUnit)
-	o.LookbackUnit = unitKey(a.lookbackUnit)
-	o.Workers = int(a.workers.Value)
-	o.DeviceWorkers = int(a.deviceWorkers.Value)
-	o.NoSearch = a.opt.NoSearch
-	o.DeepAVCheck = a.opt.DeepAVCheck
-	o.AVSeconds = int(a.avSeconds.Value)
-	o.AVWorkers = int(a.avWorkers.Value)
-	o.AVLimit = int(a.avLimit.Value)
-	o.SilenceDB = a.silenceDB.Value
-	o.BusyStart = int(a.busyStart.Value)
-	o.BusyEnd = int(a.busyEnd.Value)
-	o.BusyDaysAgo = int(a.busyDaysAgo.Value)
-	o.AVSave = a.opt.AVSave
-	o.AVSaveRoot = strings.TrimSpace(a.saveRoot)
+	o.Lookback = lookbackMinutes(a.lookbackValue.Peek(), a.lookbackUnit.Peek())
+	o.LookbackUnit = unitKey(a.lookbackUnit.Peek())
+	o.Workers = int(a.workers.Peek())
+	o.DeviceWorkers = int(a.deviceWorkers.Peek())
+	o.NoSearch = a.noSearch.Peek()
+	o.DeepAVCheck = a.modeSeg.Peek() == 1
+	o.AVSeconds = int(a.avSeconds.Peek())
+	o.AVWorkers = int(a.avWorkers.Peek())
+	o.AVLimit = int(a.avLimit.Peek())
+	o.SilenceDB = a.silenceDB.Peek()
+	o.BusyStart = int(a.busyStart.Peek())
+	o.BusyEnd = int(a.busyEnd.Peek())
+	o.BusyDaysAgo = int(a.busyDaysAgo.Peek())
+	o.AVSave = o.DeepAVCheck && a.avSave.Peek()
+	o.AVSaveRoot = strings.TrimSpace(a.saveRoot.Peek())
 	return o
 }
 
-func (a *App) syncFormFromOptions() {
+func (a *App) applyOptions(o model.ScanOptions) {
 	// Saving clips is a deep-AV feature: scan.Build treats AVSave as an
 	// implicit deep switch. Normalize the persisted state so the dialog and
 	// the actual scan cannot disagree when an older profile has AVSave=true
 	// but DeepAVCheck=false.
-	if a.opt.AVSave {
-		a.opt.DeepAVCheck = true
+	if o.AVSave {
+		o.DeepAVCheck = true
 	}
-	o := a.opt
-	a.lookbackUnit = "分钟"
+	unit := "分钟"
 	value := float64(o.Lookback)
 	if o.LookbackUnit == "hour" && o.Lookback%60 == 0 {
-		a.lookbackUnit = "小时"
+		unit = "小时"
 		value = float64(o.Lookback / 60)
 	} else if o.LookbackUnit == "day" && o.Lookback%(24*60) == 0 {
-		a.lookbackUnit = "天"
+		unit = "天"
 		value = float64(o.Lookback / (24 * 60))
 	}
-	a.lookbackValue.set(value)
-	a.workers.set(float64(o.Workers))
-	if o.DeviceWorkers <= 0 {
-		o.DeviceWorkers = 2
+	a.lookbackUnit.Set(unit)
+	a.lookbackValue.Set(value)
+	a.workers.Set(float64(o.Workers))
+	dw := o.DeviceWorkers
+	if dw <= 0 {
+		dw = 2
 	}
-	a.deviceWorkers.set(float64(o.DeviceWorkers))
-	a.avSeconds.set(float64(o.AVSeconds))
-	a.avWorkers.set(float64(o.AVWorkers))
-	a.avLimit.set(float64(o.AVLimit))
-	a.silenceDB.set(o.SilenceDB)
-	a.busyStart.set(float64(o.BusyStart))
-	a.busyEnd.set(float64(o.BusyEnd))
-	a.busyDaysAgo.set(float64(o.BusyDaysAgo))
-	a.saveRoot = o.AVSaveRoot
+	a.deviceWorkers.Set(float64(dw))
+	a.noSearch.Set(o.NoSearch)
+	if o.DeepAVCheck {
+		a.modeSeg.Set(1)
+	} else {
+		a.modeSeg.Set(0)
+	}
+	a.avSeconds.Set(float64(o.AVSeconds))
+	a.avWorkers.Set(float64(o.AVWorkers))
+	a.avLimit.Set(float64(o.AVLimit))
+	a.silenceDB.Set(o.SilenceDB)
+	a.busyStart.Set(float64(o.BusyStart))
+	a.busyEnd.Set(float64(o.BusyEnd))
+	a.busyDaysAgo.Set(float64(o.BusyDaysAgo))
+	a.avSave.Set(o.AVSave)
+	a.saveRoot.Set(o.AVSaveRoot)
 }
 
 func (a *App) reloadProfiles() {
 	if a.store == nil {
 		return
 	}
-	a.profiles = a.store.ListProfiles()
-	sort.Strings(a.profiles)
+	names := a.store.ListProfiles()
+	sort.Strings(names)
+	a.profiles.Set(names)
 }
 
 // applyProfile loads a profile into the form state.
@@ -326,140 +418,109 @@ func (a *App) applyProfile(name string) {
 	}
 	prof, err := a.store.GetProfile(name)
 	if err != nil {
-		a.startupErr = "读取档案失败: " + err.Error()
+		a.startupErr.Set("读取档案失败: " + err.Error())
 		return
 	}
-	// ResolveDevices fills passwords from the OS credential store. Using the
-	// raw GetProfile copy here was the reason GUI scans authenticated with an
-	// empty password while the CLI worked.
+	// ResolveDevices fills passwords from the OS credential store.
 	devices, err := a.store.ResolveDevices(name)
 	if err != nil {
-		a.startupErr = "读取设备凭证失败: " + err.Error()
+		a.startupErr.Set("读取设备凭证失败: " + err.Error())
 		return
 	}
-	a.profile = name
-	a.profileChoice = name
-	a.devices = append([]model.Device(nil), devices...)
-	a.opt = prof.ScanOptions
-	if a.opt.Lookback <= 0 {
-		a.opt.Lookback = 60
+	a.profile.Set(name)
+	a.devices.Set(slices.Clone(devices))
+
+	opts := prof.ScanOptions
+	if opts.Lookback <= 0 {
+		opts.Lookback = 60
 	}
-	a.syncFormFromOptions()
+	a.applyOptions(opts)
 	a.rebuildTargets()
-	a.selectedDev = -1
-	if a.deviceList.Selected != nil {
-		*a.deviceList.Selected = -1
-	}
-	// Start on the first device: scanning "all" would serialize unreachable
-	// devices before the user sees any result. "全部设备" stays one click away.
-	if len(a.devices) > 0 {
-		a.selectedDev = 0
-		a.target = deviceName(a.devices[0], 0)
+
+	selIdx := -1
+	targetName := allDevices
+	if len(devices) > 0 {
+		selIdx = 0
+		targetName = deviceName(devices[0], 0)
 		if a.settings.LastTarget == allDevices {
-			a.selectedDev = -1
-			a.target = allDevices
+			selIdx = -1
+			targetName = allDevices
 		} else if a.settings.LastTarget != "" {
-			for i, d := range a.devices {
+			for i, d := range devices {
 				if deviceName(d, i) == a.settings.LastTarget {
-					a.selectedDev = i
-					a.target = a.settings.LastTarget
+					selIdx = i
+					targetName = a.settings.LastTarget
 					break
 				}
 			}
 		}
 	}
-	if a.deviceList.Selected != nil {
-		if a.selectedDev >= 0 {
-			*a.deviceList.Selected = a.selectedDev
-		} else {
-			*a.deviceList.Selected = -1
-		}
-	}
+	a.selectedDev.Set(selIdx)
+	a.target.Set(targetName)
+
 	a.scanSeq++
-	a.report = nil
-	a.reports = nil
-	a.diff = nil
-	a.diffs = map[string]*history.Diff{}
-	if a.table.Selected != nil {
-		*a.table.Selected = -1
-	}
+	a.report.Set(nil)
+	a.reports.Set(nil)
+	a.diff.Set(nil)
+	a.diffs.Set(map[string]*history.Diff{})
+	a.selectedRecKey.Set("")
 	a.store.SetActive(name)
 	a.saveSettings()
 }
 
 // rebuildTargets refreshes the scan-target choices after device edits.
 func (a *App) rebuildTargets() {
-	names := []string{allDevices}
-	for i, d := range a.devices {
-		n := d.Name
-		if n == "" {
-			n = fmt.Sprintf("设备%d", i+1)
-		}
-		names = append(names, n)
+	devs := a.devices.Peek()
+	cur := a.target.Peek()
+	if cur == allDevices {
+		return
 	}
-	found := false
-	for _, n := range names {
-		if n == a.target {
-			found = true
+	for i, d := range devs {
+		if deviceName(d, i) == cur {
+			return
 		}
 	}
-	if !found {
-		a.target = allDevices
-		a.selectedDev = -1
-		if a.deviceList.Selected != nil {
-			*a.deviceList.Selected = -1
-		}
-	}
+	a.target.Set(allDevices)
+	a.selectedDev.Set(-1)
 }
 
 func (a *App) targetDevices() []model.Device {
-	if a.target == "" || a.target == allDevices {
-		return append([]model.Device(nil), a.devices...)
+	devs := a.devices.Peek()
+	curTarget := a.target.Peek()
+	if curTarget == "" || curTarget == allDevices {
+		return slices.Clone(devs)
 	}
-	if a.selectedDev >= 0 && a.selectedDev < len(a.devices) &&
-		deviceName(a.devices[a.selectedDev], a.selectedDev) == a.target {
-		return []model.Device{a.devices[a.selectedDev]}
+	idx := a.selectedDev.Peek()
+	if idx >= 0 && idx < len(devs) && deviceName(devs[idx], idx) == curTarget {
+		return []model.Device{devs[idx]}
 	}
-	for i, d := range a.devices {
-		if deviceName(d, i) == a.target {
+	for i, d := range devs {
+		if deviceName(d, i) == curTarget {
 			return []model.Device{d}
 		}
 	}
 	return nil
 }
 
-func (a *App) activeDevice() (model.Device, bool) {
-	devs := a.targetDevices()
-	if len(devs) == 1 {
-		return devs[0], true
-	}
-	if a.selectedDev >= 0 && a.selectedDev < len(a.devices) {
-		return a.devices[a.selectedDev], true
-	}
-	if len(a.devices) > 0 {
-		return a.devices[0], true
-	}
-	return model.Device{}, false
-}
-
 // saveProfile persists the current devices and options into profiles.json.
 func (a *App) saveProfile() {
-	if a.store == nil || a.profile == "" {
+	name := a.profile.Peek()
+	if a.store == nil || name == "" {
 		return
 	}
 	prof := &model.Profile{
-		Name:        a.profile,
-		Devices:     append([]model.Device(nil), a.devices...),
+		Name:        name,
+		Devices:     slices.Clone(a.devices.Peek()),
 		ScanOptions: a.options(),
 	}
-	if err := a.store.UpdateProfile(a.profile, prof); err != nil {
+	if err := a.store.UpdateProfile(name, prof); err != nil {
 		a.logf("保存档案失败: "+err.Error(), "error")
 	}
 }
 
 // startScan launches an inspection in the background.
 func (a *App) startScan() {
-	if a.scanning || a.store == nil {
+	if a.scanning.Peek() || a.store == nil {
 		return
 	}
 	a.saveProfile()
@@ -471,22 +532,23 @@ func (a *App) startScan() {
 	opts := a.options()
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancelScan = cancel
-	a.scanning = true
-	a.singleCheck = false
+	a.scanning.Set(true)
+	a.singleCheck.Set(false)
 	a.scanSeq++
 	a.scanDone = make(chan struct{})
-	a.progress = 0
-	a.progressLabel = "准备巡检…"
-	a.reports = nil
-	a.logf(fmt.Sprintf("开始巡检：%s（%d 台设备）", a.target, len(devices)), "step")
+	a.progress.Set(0)
+	a.progressLabel.Set("准备巡检…")
+	a.reports.Set(nil)
+	a.logf(fmt.Sprintf("开始巡检：%s（%d 台设备）", a.target.Peek(), len(devices)), "step")
 
+	seq := a.scanSeq
 	go func() {
 		defer cancel()
 		defer func() {
 			if r := recover(); r != nil {
 				a.post(func() {
-					a.scanning = false
-					a.singleCheck = false
+					a.scanning.Set(false)
+					a.singleCheck.Set(false)
 					a.cancelScan = nil
 					a.currentNVR = nil
 					a.logf(fmt.Sprintf("巡检异常终止: %v", r), "error")
@@ -502,9 +564,9 @@ func (a *App) startScan() {
 			if now-a.lastProgressNanos.Load() > int64(80*time.Millisecond) || p.Overall >= 1 {
 				a.lastProgressNanos.Store(now)
 				a.post(func() {
-					a.progress = p.Overall
+					a.progress.Set(p.Overall)
 					if p.Message != "" {
-						a.progressLabel = p.Message
+						a.progressLabel.Set(p.Message)
 					}
 				})
 			}
@@ -515,33 +577,33 @@ func (a *App) startScan() {
 		}
 		if len(devices) == 1 {
 			rep := a.runner.RunWith(devices[0], opts, deviceName(devices[0], 0), progress, onNVR)
-			// Snapshot cancellation before defer cancel() fires when this goroutine
-			// returns; a.post dispatches asynchronously to the UI thread.
 			cancelled := ctx.Err() != nil
 			a.post(func() {
 				if cancelled {
 					a.finishScanCancelled()
 					return
 				}
-				a.reports = []model.Report{rep}
-				a.finishScan(&a.reports[0])
+				reps := []model.Report{rep}
+				a.reports.Set(reps)
+				a.finishScan(&reps[0])
 			})
 			return
 		}
-		seq := a.scanSeq
 		onDevice := func(rep model.Report) {
 			a.post(func() {
 				if seq != a.scanSeq {
 					return
 				}
-				if a.lastHealth == nil {
-					a.lastHealth = map[string]string{}
+				cur := maps.Clone(a.lastHealth.Peek())
+				if cur == nil {
+					cur = map[string]string{}
 				}
 				if rep.Error != "" {
-					a.lastHealth[rep.IP] = "失败"
+					cur[rep.IP] = "失败"
 				} else if rep.Health.Status != "" {
-					a.lastHealth[rep.IP] = rep.Health.Status
+					cur[rep.IP] = rep.Health.Status
 				}
+				a.lastHealth.Set(cur)
 			})
 		}
 		reps := a.runner.QueueWith(devices, opts, progress, onDevice, onNVR)
@@ -551,10 +613,10 @@ func (a *App) startScan() {
 				a.finishScanCancelled()
 				return
 			}
-			a.reports = reps
-			if len(a.reports) > 0 {
-				idx := pickInitialReportIndex(a.reports)
-				a.finishScan(&a.reports[idx])
+			a.reports.Set(reps)
+			if len(reps) > 0 {
+				idx := pickInitialReportIndex(reps)
+				a.finishScan(&reps[idx])
 			} else {
 				a.finishScan(nil)
 			}
@@ -587,13 +649,11 @@ func (a *App) closeScanDone() {
 	}
 }
 
-// finishScanCancelled resets scan state without overwriting the previously
-// displayed report or marking devices red when the user cancels a scan.
 func (a *App) finishScanCancelled() {
-	a.scanning = false
+	a.scanning.Set(false)
 	a.cancelScan = nil
 	a.currentNVR = nil
-	a.progressLabel = "巡检已取消"
+	a.progressLabel.Set("巡检已取消")
 	a.logf("巡检已取消", "warn")
 	a.closeScanDone()
 }
@@ -602,37 +662,38 @@ func (a *App) finishScanCancelled() {
 // (such as ffmpeg) are stopped before the desktop app exits.
 func (a *App) Shutdown() {
 	a.cancelRunning()
+	if a.settingsOpen.Peek() {
+		a.saveProfile()
+	}
 	a.SaveSettings()
 }
 
 func (a *App) finishScan(rep *model.Report) {
-	a.scanning = false
+	a.scanning.Set(false)
 	a.cancelScan = nil
 	a.currentNVR = nil
-	a.progress = 1
+	a.progress.Set(1)
 	if rep == nil {
-		a.progressLabel = "巡检结束"
+		a.progressLabel.Set("巡检结束")
 		a.closeScanDone()
 		return
 	}
-	a.report = rep
-	a.resultDevice = reportChoiceLabel(*rep, a.reports)
-	a.selectedRow = -1
+	allReps := a.reports.Peek()
+	a.report.Set(rep)
+	a.resultDevice.Set(reportChoiceLabel(*rep, allReps))
 	if len(rep.Records) > 0 {
-		a.selectedRow = 0
-		*a.table.Selected = 0
+		a.selectedRecKey.Set(recordKey(rep.Records[0]))
+	} else {
+		a.selectedRecKey.Set("")
 	}
 	if rep.Error != "" {
-		a.progressLabel = "巡检失败"
+		a.progressLabel.Set("巡检失败")
 		a.logf(rep.Error, "error")
 	} else {
-		a.progressLabel = "巡检完成"
+		a.progressLabel.Set("巡检完成")
 		a.logf(fmt.Sprintf("巡检完成：%s（健康 %s）", rep.DeviceName, rep.Health.Status), levelForHealth(rep.Health.Status))
 	}
-	// Archive first: the diff below must compare against the *previous* scan, so
-	// each device's fresh file has to be excluded. Reading the archive can take
-	// hundreds of ms with many reports, hence the background computation.
-	reports := a.reports
+	reports := allReps
 	if len(reports) == 0 {
 		reports = []model.Report{*rep}
 	}
@@ -647,8 +708,8 @@ func (a *App) finishScan(rep *model.Report) {
 		}
 		toDiff = append(toDiff, reports[i])
 	}
-	a.diffs = map[string]*history.Diff{}
-	a.diff = nil
+	a.diffs.Set(map[string]*history.Diff{})
+	a.diff.Set(nil)
 	if len(toDiff) > 0 {
 		seq := a.scanSeq
 		go func() {
@@ -663,11 +724,11 @@ func (a *App) finishScan(rep *model.Report) {
 			}
 			a.post(func() {
 				if seq != a.scanSeq || len(diffs) == 0 {
-					return // a newer scan already published its own diffs
+					return
 				}
-				a.diffs = diffs
-				if a.report != nil {
-					a.diff = a.diffs[a.report.IP]
+				a.diffs.Set(diffs)
+				if cur := a.report.Peek(); cur != nil {
+					a.diff.Set(diffs[cur.IP])
 				}
 			})
 		}()
@@ -684,23 +745,26 @@ func (a *App) ScanDone() <-chan struct{} {
 	return a.scanDone
 }
 
-// DiffFor returns the last published comparison for a device. The background
-// diff publishes through post(), so callers that are not on the UI thread must
-// use this accessor instead of touching a.diffs.
+// DiffFor returns the last published comparison for a device.
 func (a *App) DiffFor(ip string) *history.Diff {
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
-	return a.diffs[ip]
+	if m := a.diffs.Peek(); m != nil {
+		return m[ip]
+	}
+	return nil
 }
 
-// recordLastHealth keeps a per-device verdict for the sidebar list.
 func (a *App) recordLastHealth() {
-	if a.lastHealth == nil {
-		a.lastHealth = map[string]string{}
+	cur := maps.Clone(a.lastHealth.Peek())
+	if cur == nil {
+		cur = map[string]string{}
 	}
-	reps := a.reports
-	if len(reps) == 0 && a.report != nil {
-		reps = []model.Report{*a.report}
+	reps := a.reports.Peek()
+	if len(reps) == 0 {
+		if r := a.report.Peek(); r != nil {
+			reps = []model.Report{*r}
+		}
 	}
 	for _, r := range reps {
 		if r.IP == "" {
@@ -713,53 +777,73 @@ func (a *App) recordLastHealth() {
 		if status == "" {
 			status = "未知"
 		}
-		a.lastHealth[r.IP] = status
+		cur[r.IP] = status
 	}
+	a.lastHealth.Set(cur)
 }
 
-// cancelRunning cancels the current scan.
 func (a *App) cancelRunning() {
 	if a.cancelScan != nil {
 		a.cancelScan()
 		a.logf("已请求取消巡检…", "warn")
 	}
-	// The NVR client already received the cancelable context in onNVR;
-	// canceling it is enough for recording/AV checks to stop.
-
 }
 
-// runSingleCheck re-probes the selected table rows.
+func recordKey(r model.Record) string {
+	return r.TrackID + "|" + r.Channel
+}
+
+func (a *App) selectedRecord() (model.Record, bool) {
+	rep := a.report.Peek()
+	if rep == nil {
+		return model.Record{}, false
+	}
+	key := a.selectedRecKey.Peek()
+	if key == "" {
+		return model.Record{}, false
+	}
+	for _, r := range rep.Records {
+		if recordKey(r) == key {
+			return r, true
+		}
+	}
+	return model.Record{}, false
+}
+
+// runSingleCheck re-probes the selected table row.
 func (a *App) runSingleCheck() {
-	if a.scanning || a.singleCheck || a.report == nil {
+	if a.scanning.Peek() || a.singleCheck.Peek() {
 		return
 	}
-	var recs []model.Record
-	if a.selectedRow >= 0 && a.selectedRow < len(a.report.Records) {
-		recs = []model.Record{a.report.Records[a.selectedRow]}
+	rep := a.report.Peek()
+	if rep == nil {
+		return
 	}
-	if len(recs) == 0 {
+	rec, ok := a.selectedRecord()
+	if !ok {
 		a.logf("请先在通道表中选择一行", "warn")
 		return
 	}
-	dev, ok := a.deviceForReport(*a.report)
+	dev, ok := a.deviceForReport(*rep)
 	if !ok {
 		a.logf("当前结果对应的设备不在档案中", "error")
 		return
 	}
+	recs := []model.Record{rec}
 	opts := a.options()
 	seq := a.scanSeq
-	targetIP := a.report.IP
+	targetIP := rep.IP
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancelScan = cancel
-	a.singleCheck = true
-	a.logf("开始单路抽检："+recs[0].Name, "step")
+	a.singleCheck.Set(true)
+	a.logf("开始单路抽检："+rec.Name, "step")
 	go func() {
 		defer cancel()
 		defer func() {
 			if r := recover(); r != nil {
 				a.post(func() {
-					a.scanning = false
-					a.singleCheck = false
+					a.scanning.Set(false)
+					a.singleCheck.Set(false)
 					a.cancelScan = nil
 					a.logf(fmt.Sprintf("巡检异常终止: %v", r), "error")
 				})
@@ -770,8 +854,8 @@ func (a *App) runSingleCheck() {
 				a.logFromWorker(p.Message, "info")
 			}
 			a.post(func() {
-				a.progress = p.Overall
-				a.progressLabel = p.Message
+				a.progress.Set(p.Overall)
+				a.progressLabel.Set(p.Message)
 			})
 		}
 		onNVR := func(n *scan.NVR) {
@@ -780,7 +864,7 @@ func (a *App) runSingleCheck() {
 		}
 		updated, err := a.runner.RunSingleAVWith(recs, dev, opts, progress, onNVR)
 		a.post(func() {
-			a.singleCheck = false
+			a.singleCheck.Set(false)
 			a.cancelScan = nil
 			a.currentNVR = nil
 			if err != nil {
@@ -790,43 +874,46 @@ func (a *App) runSingleCheck() {
 			if a.scanSeq != seq {
 				return
 			}
-			applyUpdate := func(rep *model.Report) {
-				if rep == nil {
-					return
-				}
+			applyUpdate := func(r model.Report) model.Report {
+				r.Records = slices.Clone(r.Records)
 				for _, u := range updated {
-					for i := range rep.Records {
-						if rep.Records[i].Channel == u.Channel {
-							rep.Records[i] = u
+					for i := range r.Records {
+						if r.Records[i].Channel == u.Channel {
+							r.Records[i] = u
 						}
 					}
 				}
-				rep.DeepAVCheck = true
-				rep.Health = health.Summarize(rep.Cameras, rep.Records, rep.Drives, rep.DiskOverwrite, rep.DeepAVCheck)
+				r.DeepAVCheck = true
+				r.Health = health.Summarize(r.Cameras, r.Records, r.Drives, r.DiskOverwrite, r.DeepAVCheck)
+				return r
 			}
-			if a.report != nil && a.report.IP == targetIP {
-				applyUpdate(a.report)
-				if a.detailOpen {
+			if cur := a.report.Peek(); cur != nil && cur.IP == targetIP {
+				next := applyUpdate(*cur)
+				a.report.Set(&next)
+				if det := a.detailRec.Peek(); det != nil {
 					for _, u := range updated {
-						if a.detailRecord.Channel == u.Channel {
-							a.detailRecord = u
+						if det.Channel == u.Channel {
+							uCopy := u
+							a.detailRec.Set(&uCopy)
 						}
 					}
 				}
 			}
-			for i := range a.reports {
-				if a.reports[i].IP == targetIP && (a.report == nil || &a.reports[i] != a.report) {
-					applyUpdate(&a.reports[i])
+			allReps := slices.Clone(a.reports.Peek())
+			for i := range allReps {
+				if allReps[i].IP == targetIP {
+					allReps[i] = applyUpdate(allReps[i])
 				}
 			}
+			a.reports.Set(allReps)
 			a.recordLastHealth()
-			a.logf("单路抽检完成："+recs[0].Name, "ok")
+			a.logf("单路抽检完成："+rec.Name, "ok")
 		})
 	}()
 }
 
 func (a *App) deviceForReport(rep model.Report) (model.Device, bool) {
-	for _, d := range a.devices {
+	for _, d := range a.devices.Peek() {
 		if d.IP == rep.IP {
 			return d, true
 		}
@@ -834,9 +921,6 @@ func (a *App) deviceForReport(rep model.Report) (model.Device, bool) {
 	return model.Device{}, false
 }
 
-// saveHistory archives the report.
-// saveHistory archives the report and returns the file path ("" when there was
-// nothing to save) so the diff can skip it.
 func (a *App) saveHistory(rep *model.Report) string {
 	if rep == nil || rep.Error != "" {
 		return ""
@@ -849,37 +933,37 @@ func (a *App) saveHistory(rep *model.Report) string {
 	return path
 }
 
-// openHistory loads the archive list and shows the dialog.
 func (a *App) openHistory() {
 	list, err := history.ListReports()
 	if err != nil {
 		a.logf("读取历史报告失败: "+err.Error(), "error")
 		return
 	}
-	a.historyList = list
-	a.historySel = -1
-	a.historyOpen = true
+	a.historyList.Set(list)
+	a.historySelPath.Set("")
+	a.historyOpen.Set(true)
 }
 
-// logf appends a log line on the UI thread.
 func (a *App) logf(text, level string) {
 	if strings.TrimSpace(text) == "" {
 		return
 	}
 	a.logMu.Lock()
-	a.logs = append(a.logs, logLine{Text: text, Level: level})
-	if len(a.logs) > 5000 {
-		a.logs = a.logs[len(a.logs)-5000:]
-	}
+	a.nextLogID++
+	id := a.nextLogID
 	a.logMu.Unlock()
+	cur := slices.Clone(a.logs.Peek())
+	cur = append(cur, logLine{ID: id, Text: text, Level: level})
+	if len(cur) > 5000 {
+		cur = cur[len(cur)-5000:]
+	}
+	a.logs.Set(cur)
 }
 
-// logFromWorker posts a log line from a background goroutine.
 func (a *App) logFromWorker(text, level string) {
 	a.post(func() { a.logf(text, level) })
 }
 
-// post runs fn on the window's main thread.
 func (a *App) post(fn func()) {
 	if a.postFn != nil {
 		a.postFn(fn)
@@ -889,12 +973,15 @@ func (a *App) post(fn func()) {
 		a.win.Update(fn)
 		return
 	}
+	if c := a.getUIContext(); c != nil {
+		c.Post(fn)
+		return
+	}
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
 	fn()
 }
 
-// settingsFile is where UI settings live.
 func settingsFile() string { return filepath.Join(config.AppDataDir(), "ui_settings.json") }
 
 func (a *App) loadSettings() {
@@ -902,17 +989,17 @@ func (a *App) loadSettings() {
 	if err != nil {
 		return
 	}
-	var s Settings
-	if json.Unmarshal(data, &s) == nil {
-		a.settings = s
-		if s.SideWidth > 200 && s.SideWidth < 700 {
-			a.sideWidth = s.SideWidth
+	var st Settings
+	if json.Unmarshal(data, &st) == nil {
+		a.settings = st
+		if st.SideWidth > 200 && st.SideWidth < 700 {
+			a.sideWidth.Set(st.SideWidth)
 		}
-		if s.Theme != "" {
-			a.themeMode = s.Theme
+		if st.Theme != "" {
+			a.themeMode.Set(st.Theme)
 		}
-		if len(s.ColumnsOrder) > 0 || len(s.ColumnsWidth) > 0 {
-			a.table.Columns = ui.TableLayout{Order: s.ColumnsOrder, Widths: s.ColumnsWidth}
+		if len(st.ColumnsOrder) > 0 || len(st.ColumnsWidth) > 0 {
+			a.tableLayout.Set(ui.TableLayout{Order: st.ColumnsOrder, Widths: st.ColumnsWidth})
 		}
 	}
 }
@@ -925,14 +1012,15 @@ func (a *App) SaveSettings() {
 }
 
 func (a *App) saveSettings() {
-	a.settings.Theme = a.themeMode
-	a.settings.SideWidth = a.sideWidth
-	a.settings.LastTarget = a.target
-	if len(a.table.Columns.Order) > 0 {
-		a.settings.ColumnsOrder = a.table.Columns.Order
+	a.settings.Theme = a.themeMode.Peek()
+	a.settings.SideWidth = a.sideWidth.Peek()
+	a.settings.LastTarget = a.target.Peek()
+	layout := a.tableLayout.Peek()
+	if len(layout.Order) > 0 {
+		a.settings.ColumnsOrder = layout.Order
 	}
-	if len(a.table.Columns.Widths) > 0 {
-		a.settings.ColumnsWidth = a.table.Columns.Widths
+	if len(layout.Widths) > 0 {
+		a.settings.ColumnsWidth = layout.Widths
 	}
 	data, err := json.MarshalIndent(a.settings, "", "  ")
 	if err != nil {
@@ -999,7 +1087,6 @@ func levelForHealth(status string) string {
 }
 
 // ffmpegAvailable reports whether the bundled/PATH ffmpeg tools exist.
-// Cached per App instance so 60fps UI rendering does not re-stat PATH every frame.
 func (a *App) ffmpegAvailable() bool {
 	a.ffmpegOnce.Do(func() {
 		t := util.Tools()

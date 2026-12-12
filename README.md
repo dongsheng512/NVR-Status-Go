@@ -1,6 +1,6 @@
 # NVR Status 3.0（Go + MyGo）
 
-海康威视 NVR 状态巡检工具。**自 2026-11 起，本仓库（Go 1.27 + [MyGo](https://github.com/egoist/mygo) v0.5.1）是唯一开发主线**。Python/PySide6 v2.3.0 保留在[独立旧仓库](https://github.com/dongsheng512/NVR-Status)，仅作归档；两个仓库彼此独立、历史不共享。
+海康威视 NVR 状态巡检工具。**自 2026-11 起，本仓库（Go 1.27 + [MyGo](https://github.com/egoist/mygo) v1.0.0-beta.11）是唯一开发主线**。Python/PySide6 v2.3.0 保留在[独立旧仓库](https://github.com/dongsheng512/NVR-Status)，仅作归档；两个仓库彼此独立、历史不共享。
 
 - **业务核心**：纯 Go，无 GUI 依赖；GUI、CLI、Agent 共用同一套 `internal/` 包。
 - **GUI**：MyGo 原生绘制（GPU、无 WebView），发布产物只有它。

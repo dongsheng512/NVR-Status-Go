@@ -12,28 +12,42 @@ import (
 // log would yank itself away from under someone reading it.
 func TestLogFollowsItsEndUntilTheUserScrollsUp(t *testing.T) {
 	app := newTestApp(t)
-	app.logExpanded = true
+	app.logExpanded.Set(true)
 	for i := 0; i < 400; i++ {
 		app.logf(fmt.Sprintf("第 %d 行：通道 1 录像正常", i), "")
 	}
 
 	tt := ui.NewTester(app.View, 1000, 700)
+	t.Cleanup(tt.Close)
 	tt.Frame()
 
-	if app.logScroll.MaxY <= 0 {
-		t.Fatalf("log did not overflow its box (MaxY=%v); this case proves nothing", app.logScroll.MaxY)
+	if app.logList == nil {
+		t.Fatal("logList was not mounted")
 	}
-	// Following means the view sits at the end; the container writes back the
-	// offset it clamped, so compare against MaxY rather than MaxFloat32.
-	if app.logScroll.Y < app.logScroll.MaxY {
-		t.Fatalf("view did not follow the end: Y=%v MaxY=%v", app.logScroll.Y, app.logScroll.MaxY)
+	if !app.logList.AtEnd() {
+		t.Fatal("view did not start/follow at the end")
 	}
 
-	// Reading back: the next frame must leave the view where the user put it.
-	mid := app.logScroll.MaxY / 2
-	app.logScroll.Y = mid
-	tt.Frame()
-	if app.logScroll.Y != mid {
-		t.Fatalf("view moved off the read position: Y=%v want %v", app.logScroll.Y, mid)
+	// Scrolling up must unpin FollowEnd and keep the user's position even as
+	// new lines arrive.
+	if !app.logList.ScrollBy(-200) {
+		t.Fatal("log did not overflow or scroll up")
 	}
+	tt.Frame()
+	if app.logList.AtEnd() {
+		t.Fatal("expected AtEnd() == false after scrolling up")
+	}
+
+	app.logf("第 401 行：追加新日志", "info")
+	tt.Frame()
+	if app.logList.AtEnd() {
+		t.Fatal("appending a log line yanked scroll back to the end")
+	}
+
+	app.logList.ScrollToEnd()
+	tt.Frame()
+	if !app.logList.AtEnd() {
+		t.Fatal("ScrollToEnd() did not return to the end")
+	}
+	assertCleanReactivity(t, tt)
 }
