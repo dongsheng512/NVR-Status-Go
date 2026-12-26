@@ -397,6 +397,13 @@ func bundle(cfg bundleConfig) error {
 		fmt.Fprintf(cfg.Out, "ok  %s: %s\n", name, first)
 	}
 
+	var size int64
+	for _, e := range entries {
+		if st, err := e.Info(); err == nil {
+			size += st.Size()
+		}
+	}
+
 	// Atomically swap staging dir into cfg.Dest without leaving cfg.Dest empty on error.
 	backup := stage + ".old"
 	hadDest := false
@@ -417,12 +424,6 @@ func bundle(cfg bundleConfig) error {
 		_ = os.RemoveAll(backup)
 	}
 
-	var size int64
-	for _, e := range entries {
-		if st, err := e.Info(); err == nil {
-			size += st.Size()
-		}
-	}
 	fmt.Fprintf(cfg.Out, "\nbundled %d files, %.1f MB -> %s\n", len(entries), float64(size)/1e6, cfg.Dest)
 	return nil
 }
