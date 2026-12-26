@@ -904,8 +904,7 @@ func (a *App) drivesSection() {
 					ui.Text(capText).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.Width(64), s.SingleLine(true))
 					if pct, ok := util.ParsePercent(d.Usage); ok {
 						ui.Meter(clampFloat(pct, 0, 100), 0, 100, &ui.MeterLevels{
-							Warning:  85,
-							Critical: 95,
+							NormalColor: s.Palette.Accent,
 						}).Label(d.Name + " 使用率").Style(s.Width(120))
 					}
 					ui.Text(d.Usage).Style(s.FontSize(10), s.TextColor(statusColor(usageTone(d.Usage))), s.Width(52))

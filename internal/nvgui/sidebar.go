@@ -244,12 +244,8 @@ func (a *App) actions() {
 	})
 	ui.Row().Style(s.Gap(8)).Children(func() {
 		ui.Show(func() bool { return a.scanning.Get() || a.singleCheck.Get() }, func() {
-			ui.Button("取消巡检").
-				Style(
-					s.Grow(1),
-					s.Background(s.Palette.Danger),
-					s.TextColor(s.Palette.AccentText),
-				).
+			ui.PrimaryButton("取消巡检").
+				Style(s.Grow(1)).
 				OnClick(a.cancelRunning)
 		}, func() {
 			ui.PrimaryButton("开始巡检").
