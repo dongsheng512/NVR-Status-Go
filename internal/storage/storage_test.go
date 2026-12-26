@@ -166,3 +166,36 @@ func TestStorageStatusNonNumericFreeSpaceIsUnknown(t *testing.T) {
 		t.Fatalf("non-numeric freeSpace should stay 未知, got %+v", drives[0])
 	}
 }
+
+func TestParseStrategyChineseEdgeCases(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{
+		{"关键时刻覆盖", true},
+		{"无缝循环覆盖", true},
+		{"不覆盖", false},
+		{"关闭循环覆盖", false},
+		{"禁止覆盖", false},
+	} {
+		got, ok := parseStrategy(tc.in)
+		if !ok || got != tc.want {
+			t.Fatalf("parseStrategy(%q) = (%v, %v), want (%v, true)", tc.in, got, ok, tc.want)
+		}
+	}
+}
+
+type cancelCtxFetcher struct{ ctx context.Context }
+
+func (c *cancelCtxFetcher) Get(string) (string, error) { return "", nil }
+func (c *cancelCtxFetcher) Context() context.Context   { return c.ctx }
+
+func TestDiskOverwriteStatusReturnsEarlyOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s := &Service{F: &cancelCtxFetcher{ctx: ctx}}
+	ow := s.DiskOverwriteStatus(nil)
+	if ow.Enabled != nil || ow.Detail != "巡检已取消" {
+		t.Fatalf("DiskOverwriteStatus on cancelled ctx = %+v", ow)
+	}
+}

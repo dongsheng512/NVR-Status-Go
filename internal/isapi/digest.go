@@ -57,20 +57,7 @@ func digestAlgorithmSupported(alg string) bool {
 // parseDigestChallenge parses a single WWW-Authenticate header value. It
 // tolerates Basic challenges, comma-combined headers, and unknown extensions.
 func parseDigestChallenge(header string) (*digestChallenge, bool) {
-	text := strings.TrimSpace(header)
-	rest := ""
-	if len(text) >= len("Digest") && strings.EqualFold(text[:len("Digest")], "Digest") {
-		r := text[len("Digest"):]
-		if r == "" || r[0] == ' ' || r[0] == '\t' {
-			rest = r
-		}
-	} else {
-		// Handle combined headers such as `Basic realm="x", Digest realm="y", nonce="..."`.
-		lower := strings.ToLower(text)
-		if idx := strings.Index(lower, "digest "); idx >= 0 {
-			rest = text[idx+len("digest"):]
-		}
-	}
+	rest := extractDigestParams(header)
 	if rest == "" {
 		return nil, false
 	}
@@ -87,6 +74,49 @@ func parseDigestChallenge(header string) (*digestChallenge, bool) {
 		Qop:       params["qop"],
 		Stale:     strings.EqualFold(params["stale"], "true"),
 	}, true
+}
+
+// extractDigestParams locates the Digest challenge token outside quoted strings
+// (so `Basic realm="Digest foo"` is ignored), accepts space or tab whitespace,
+// and avoids byte-slicing raw input using an index into strings.ToLower.
+func extractDigestParams(header string) string {
+	text := strings.TrimSpace(header)
+	inQuote := false
+	escaped := false
+	atChallengeStart := true
+	for i := 0; i < len(text); {
+		ch := text[i]
+		if inQuote {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inQuote = false
+			}
+			i++
+			continue
+		}
+		if ch == '"' {
+			inQuote = true
+			atChallengeStart = false
+			i++
+			continue
+		}
+		if atChallengeStart && len(text)-i >= len("Digest") && strings.EqualFold(text[i:i+len("Digest")], "Digest") {
+			after := i + len("Digest")
+			if after < len(text) && (text[after] == ' ' || text[after] == '\t') {
+				return text[after:]
+			}
+		}
+		if ch == ',' {
+			atChallengeStart = true
+		} else if ch != ' ' && ch != '\t' {
+			atChallengeStart = false
+		}
+		i++
+	}
+	return ""
 }
 
 // parseAuthParams parses comma-separated key="value" / key=token pairs. Quoted

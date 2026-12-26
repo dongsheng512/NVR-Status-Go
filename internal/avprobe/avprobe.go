@@ -299,10 +299,10 @@ func (s *Service) injectRTSPAuth(uri string) string {
 		return uri
 	}
 	rest := uri[len("rtsp://"):]
-	slash := strings.Index(rest, "/")
+	sep := strings.IndexAny(rest, "/?#")
 	authority, path := rest, ""
-	if slash >= 0 {
-		authority, path = rest[:slash], rest[slash:]
+	if sep >= 0 {
+		authority, path = rest[:sep], rest[sep:]
 	}
 	if at := strings.LastIndex(authority, "@"); at >= 0 {
 		authority = authority[at+1:]
@@ -318,10 +318,10 @@ func swapRTSPPort(uri string, port int) (string, bool) {
 		return "", false
 	}
 	rest := uri[len("rtsp://"):]
-	slash := strings.Index(rest, "/")
+	sep := strings.IndexAny(rest, "/?#")
 	authority, path := rest, ""
-	if slash >= 0 {
-		authority, path = rest[:slash], rest[slash:]
+	if sep >= 0 {
+		authority, path = rest[:sep], rest[sep:]
 	}
 	hostport := authority
 	if at := strings.LastIndex(authority, "@"); at >= 0 {
@@ -455,6 +455,11 @@ func (s *Service) computeClipWindow(uriS, uriE time.Time, seconds int, clipStart
 		clipS = minTime(clipS, clipE.Add(-time.Duration(sec)*time.Second))
 		if clipS.Before(uriS) {
 			clipS = uriS
+		}
+		// If the segment itself starts after cutoff (brand-new segment or
+		// clock skew), keep the window non-inverted and at or before cutoff.
+		if !clipE.After(clipS) {
+			clipS = clipE.Add(-time.Duration(sec) * time.Second)
 		}
 	}
 	return clipS, clipE
@@ -864,6 +869,12 @@ var noMappedStreamPatterns = []string{
 	"output file does not contain any stream",
 }
 
+var rtspAuthErrRe = regexp.MustCompile(`(?i)\b401\b|unauthorized|authentication failed|authorization failed`)
+
+func isRTSPAuthError(text string) bool {
+	return rtspAuthErrRe.MatchString(text)
+}
+
 func stderrNoMappedStream(text string) bool {
 	lower := strings.ToLower(text)
 	for _, pattern := range noMappedStreamPatterns {
@@ -891,6 +902,7 @@ func (s *Service) pullRTSPMap(ffmpeg string, candidates []candidate, tmpPath, st
 	lastErr := ""
 	var size int64
 	sawNoStream := false
+	lastWasNoStream := false
 	for i := range candidates {
 		if err := s.checkCancel(); err != nil {
 			return nil, err
@@ -925,6 +937,7 @@ func (s *Service) pullRTSPMap(ffmpeg string, candidates []candidate, tmpPath, st
 				if size >= opt.PartialOK {
 					return &pullResult{Status: "ok", Size: size, Used: cand}, nil
 				}
+				lastWasNoStream = false
 				lastErr = fmt.Sprintf("拉流超时(%s,%ss)", cand.Label, strconv.FormatFloat(timeout.Seconds(), 'f', -1, 64))
 				continue
 			}
@@ -937,6 +950,7 @@ func (s *Service) pullRTSPMap(ffmpeg string, candidates []candidate, tmpPath, st
 		errText := res.Stderr
 		if stderrNoMappedStream(errText) {
 			sawNoStream = true
+			lastWasNoStream = true
 			lastErr = lastErrLine(errText)
 			if lastErr == "" {
 				lastErr = "no mapped stream"
@@ -949,13 +963,19 @@ func (s *Service) pullRTSPMap(ffmpeg string, candidates []candidate, tmpPath, st
 		if size >= opt.MinOK && (res.ExitCode == 0 || size >= opt.PartialOK) {
 			return &pullResult{Status: "ok", Size: size, Used: cand}, nil
 		}
+		lastWasNoStream = false
 		if line := lastErrLine(errText); line != "" {
 			lastErr = line
 		} else {
 			lastErr = fmt.Sprintf("rc=%d", res.ExitCode)
 		}
+		// Abort remaining candidates immediately on RTSP 401 so bad credentials
+		// do not multiply failed auth attempts and lock out Hikvision accounts.
+		if isRTSPAuthError(errText) {
+			return &pullResult{Status: "fail", Size: size, LastErr: lastErr}, nil
+		}
 	}
-	if sawNoStream && size < opt.MinOK {
+	if lastWasNoStream && sawNoStream && size < opt.MinOK {
 		return &pullResult{Status: "no_stream", Size: size, LastErr: lastErr}, nil
 	}
 	return &pullResult{Status: "fail", Size: size, LastErr: lastErr}, nil
@@ -1488,9 +1508,16 @@ func (s *Service) probeChannelAt(rec *model.Record, clipS, clipE time.Time, samp
 			Window:     label,
 		}, nil
 	}
-	saveStart := clipS
-	if useClipS != nil {
+	var saveStart time.Time
+	switch {
+	case useClipS != nil:
 		saveStart = *useClipS
+	case segStart != nil:
+		saveStart = *segStart
+	case segEnd != nil:
+		saveStart = *segEnd
+	default:
+		saveStart = clipS
 	}
 	return s.probeTrackAV(rec.TrackID, uri, segStart, segEnd, rec.HasAudio,
 		useClipS, useClipE, label, rec.Channel, rec.Name, &saveStart)
@@ -1567,7 +1594,7 @@ func (s *Service) runAVJobs(records []model.Record, indexes []int, clipS, clipE 
 				}
 				res, err := func() (*probeResult, error) {
 					if s.GlobalAV != nil {
-						if err := s.GlobalAV.Acquire(s.checkCancel); err != nil {
+						if err := s.GlobalAV.AcquireContext(s.ctx()); err != nil {
 							return nil, err
 						}
 						defer s.GlobalAV.Release()

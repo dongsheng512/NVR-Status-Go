@@ -351,3 +351,28 @@ func zoneOffset(location *time.Location) int {
 	_, offset := time.Date(2026, 1, 1, 0, 0, 0, 0, location).Zone()
 	return offset
 }
+
+func TestLocationFromTimezonePOSIXDST(t *testing.T) {
+	loc := locationFromTimezone("CST-8:00:00DST01:00:00,M3.2.0,M11.1.0")
+	if got := zoneOffset(loc); got != 8*3600 {
+		t.Fatalf("POSIX DST offset = %d, want %d", got, 8*3600)
+	}
+}
+
+func TestDeviceLocationNegativeCache(t *testing.T) {
+	rec := newRouteRecorder()
+	rec.routes["/ISAPI/System/time"] = `<Time><timeZone>UNKNOWN</timeZone></Time>`
+	rec.routes["/ISAPI/System/status"] = `<Status><currentDeviceTime>2026-07-29T12:00:00</currentDeviceTime></Status>`
+	srv := httptest.NewServer(rec)
+	defer srv.Close()
+	c := New(Config{IP: "127.0.0.1", Port: 80, Quiet: true})
+	c.baseURL = srv.URL
+	_ = c.DeviceLocation()
+	if !c.tzUnresolved {
+		t.Fatal("expected tzUnresolved to be set after non-transient unresolved responses")
+	}
+	_ = c.DeviceLocation()
+	if got := rec.count("/ISAPI/System/time"); got != 1 {
+		t.Fatalf("/System/time hits = %d, want 1", got)
+	}
+}

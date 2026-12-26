@@ -1,10 +1,14 @@
 package limit
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"nvrstatus/internal/util"
 )
 
 func TestLimiterCapsConcurrency(t *testing.T) {
@@ -58,3 +62,21 @@ var errSentinel = &sentinelError{}
 type sentinelError struct{}
 
 func (*sentinelError) Error() string { return "sentinel" }
+
+func TestAcquireContextCancelsImmediately(t *testing.T) {
+	l := New(1)
+	if err := l.AcquireContext(context.Background()); err != nil {
+		t.Fatalf("first acquire: %v", err)
+	}
+	defer l.Release()
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(10*time.Millisecond, cancel)
+	start := time.Now()
+	err := l.AcquireContext(ctx)
+	if !errors.Is(err, util.ErrCancelled) {
+		t.Fatalf("err = %v, want util.ErrCancelled", err)
+	}
+	if time.Since(start) > 150*time.Millisecond {
+		t.Fatalf("AcquireContext cancel too slow: %v", time.Since(start))
+	}
+}

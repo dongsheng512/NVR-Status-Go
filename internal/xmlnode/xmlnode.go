@@ -26,18 +26,19 @@ func Parse(text string) (*Node, error) {
 	if len(text) > maxXMLBytes {
 		return nil, fmt.Errorf("xml response too large: %d bytes", len(text))
 	}
-	head := text
-	if len(head) > 4096 {
-		head = head[:4096]
-	}
-	lower := strings.ToLower(head)
-	if strings.Contains(lower, "<!doctype") || strings.Contains(lower, "<!entity") {
+	if containsDTDOrEntity(text) {
 		return nil, fmt.Errorf("xml contains DOCTYPE/ENTITY, refused")
 	}
+	text = strings.TrimPrefix(text, "\xef\xbb\xbf")
 
+	type frame struct {
+		node  *Node
+		first string
+		more  *strings.Builder
+	}
 	dec := xml.NewDecoder(strings.NewReader(text))
 	var root *Node
-	var stack []*Node
+	var stack []frame
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -54,39 +55,77 @@ func Parse(text string) (*Node, error) {
 		case xml.StartElement:
 			n := &Node{Name: t.Name.Local}
 			if len(stack) > 0 {
-				parent := stack[len(stack)-1]
+				parent := stack[len(stack)-1].node
 				parent.Children = append(parent.Children, n)
 			} else if root == nil {
 				root = n
 			}
-			stack = append(stack, n)
+			stack = append(stack, frame{node: n})
 		case xml.EndElement:
 			if len(stack) > 0 {
+				top := &stack[len(stack)-1]
+				if top.more != nil {
+					top.node.Text = strings.TrimSpace(top.more.String())
+				} else if top.first != "" {
+					top.node.Text = strings.TrimSpace(top.first)
+				}
 				stack = stack[:len(stack)-1]
 			}
 		case xml.CharData:
-			if len(stack) > 0 {
-				stack[len(stack)-1].Text += string(t)
+			if len(stack) > 0 && len(t) > 0 {
+				top := &stack[len(stack)-1]
+				if top.more != nil {
+					top.more.Write(t)
+				} else if top.first == "" {
+					top.first = string(t)
+				} else {
+					var sb strings.Builder
+					sb.Grow(len(top.first) + len(t))
+					sb.WriteString(top.first)
+					sb.Write(t)
+					top.more = &sb
+				}
 			}
 		}
 	}
 	if root == nil {
 		return nil, fmt.Errorf("empty xml")
 	}
-	trimText(root)
 	return root, nil
 }
 
-// trimText trims every node's text. Iterative for the same reason as
-// descendants: a deeply nested document must not consume the goroutine stack.
-func trimText(root *Node) {
-	stack := []*Node{root}
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		cur.Text = strings.TrimSpace(cur.Text)
-		stack = append(stack, cur.Children...)
+// containsDTDOrEntity scans the entire document for "<!doctype" or "<!entity"
+// case-insensitively without allocating a lowercased copy.
+func containsDTDOrEntity(s string) bool {
+	offset := 0
+	for {
+		idx := strings.Index(s[offset:], "<!")
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx + 2
+		rest := s[pos:]
+		if hasFoldPrefixASCII(rest, "doctype") || hasFoldPrefixASCII(rest, "entity") {
+			return true
+		}
+		offset = pos
 	}
+}
+
+func hasFoldPrefixASCII(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Find returns the first node matching a path. Paths are "Tag" for a direct

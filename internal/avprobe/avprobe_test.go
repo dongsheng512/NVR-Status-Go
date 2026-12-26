@@ -1329,3 +1329,66 @@ func TestRTSPCaseInsensitiveAndMaskEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+func TestPullRTSPMapAbortsOn401AndDoesNotMaskWithNoStream(t *testing.T) {
+	dir := t.TempDir()
+	counterFile := filepath.Join(dir, "count")
+	script := filepath.Join(dir, "fake_ffmpeg_401")
+	body := fmt.Sprintf(`#!/bin/sh
+echo x >> %q
+if [ "$(wc -l < %q | tr -d ' ')" = "1" ]; then
+  echo "Stream map '0:v:0' matches no streams" >&2
+  exit 1
+fi
+echo "method DESCRIBE failed: 401 Unauthorized" >&2
+exit 1
+`, counterFile, counterFile)
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write fake script: %v", err)
+	}
+	tmp := filepath.Join(dir, "out.mkv")
+	s := &Service{AVSeconds: 6}
+	cands := []candidate{
+		{Label: "original", URL: "rtsp://u:p@127.0.0.1/1"},
+		{Label: "short/local", URL: "rtsp://u:p@127.0.0.1/2"},
+		{Label: "short/utc", URL: "rtsp://u:p@127.0.0.1/3"},
+	}
+	res, err := s.pullRTSPMap(script, cands, tmp, "0:v:0", 6, nil, pullOptions{MinOK: 100, PartialOK: 200})
+	if err != nil {
+		t.Fatalf("pullRTSPMap err = %v", err)
+	}
+	if res.Status != "fail" {
+		t.Fatalf("Status = %q, want fail (must not mask 401 as no_stream)", res.Status)
+	}
+	raw, _ := os.ReadFile(counterFile)
+	if lines := strings.Count(string(raw), "\n"); lines != 2 {
+		t.Fatalf("ffmpeg called %d times, want 2 (should abort after 401)", lines)
+	}
+}
+
+func TestComputeClipWindowNotInvertedWhenURIAfterCutoff(t *testing.T) {
+	now := time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC)
+	s := &Service{Now: func() time.Time { return now }}
+	uriS := now.Add(-2 * time.Minute) // newer than cutoff (now-10m)
+	uriE := now.Add(-1 * time.Minute)
+	cs, ce := s.computeClipWindow(uriS, uriE, 6, nil, nil)
+	if !ce.After(cs) {
+		t.Fatalf("inverted window: clipS=%s clipE=%s", cs, ce)
+	}
+	cutoff := util.LatestAVSampleInstant(now)
+	if ce.After(cutoff) {
+		t.Fatalf("clipE=%s exceeds cutoff=%s", ce, cutoff)
+	}
+}
+
+func TestInjectAndSwapRTSPPortSlashlessQuery(t *testing.T) {
+	s := &Service{Username: "admin", Password: "pw"}
+	got := s.injectRTSPAuth("rtsp://192.0.2.10:8554?foo=a@b")
+	if got != "rtsp://admin:pw@192.0.2.10:8554?foo=a@b" {
+		t.Fatalf("injectRTSPAuth slashless = %q", got)
+	}
+	swapped, ok := swapRTSPPort("rtsp://192.0.2.10:8554?foo=a@b", 554)
+	if !ok || swapped != "rtsp://192.0.2.10:554?foo=a@b" {
+		t.Fatalf("swapRTSPPort slashless = (%q, %v)", swapped, ok)
+	}
+}

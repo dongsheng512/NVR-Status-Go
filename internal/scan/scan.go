@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 
 	"nvrstatus/internal/avprobe"
@@ -299,9 +300,15 @@ func (n *NVR) Run(progress func(model.Progress)) model.Report {
 	if len(cameras) == 0 && len(records) == 0 && len(drives) == 0 && camErr == nil && drvErr == nil {
 		raiseWarn("未获取到任何摄像头、录像或硬盘信息，请检查设备权限或接口兼容性")
 	}
-	alarms, alarmErr := n.Client.Alarms()
-	if errors.Is(alarmErr, util.ErrCancelled) || n.Client.Context().Err() != nil {
-		return errorReport(n, name, "巡检已取消")
+	var alarms []model.Alarm
+	if drvErr == nil {
+		alarms = alarmsFromDrives(drives)
+	} else {
+		var alarmErr error
+		alarms, alarmErr = n.Client.Alarms()
+		if errors.Is(alarmErr, util.ErrCancelled) || n.Client.Context().Err() != nil {
+			return errorReport(n, name, "巡检已取消")
+		}
 	}
 	emit("巡检完成", "done", 1.0)
 	return model.Report{
@@ -404,6 +411,15 @@ func (r *Runner) queueConcurrent(devices []model.Device, opt model.ScanOptions, 
 		progress(p)
 	}
 
+	// Resolve bundled ffmpeg/ffprobe once per queue run instead of repeating
+	// filesystem/PATH lookups for every device.
+	runner := r
+	if r.Options.Tools == nil {
+		cachedTools := util.Tools()
+		optCopy := r.Options
+		optCopy.Tools = func() map[string]string { return cachedTools }
+		runner = &Runner{Options: optCopy}
+	}
 	// Buffered so the producer never blocks on a worker, even if one dies.
 	// With <=4 devices this costs nothing and removes a whole class of hangs.
 	jobs := make(chan int, total)
@@ -444,7 +460,7 @@ func (r *Runner) queueConcurrent(devices []model.Device, opt model.ScanOptions, 
 						}
 					}()
 					emit(model.Progress{Message: fmt.Sprintf("—— [%d/%d] %s ——", i+1, total, name), Phase: "init", Overall: 0})
-					rep := r.runWith(dev, opt, name, func(p model.Progress) {
+					rep := runner.runWith(dev, opt, name, func(p model.Progress) {
 						mu.Lock()
 						partial[i] = clampFloat(p.Overall)
 						mu.Unlock()
@@ -541,6 +557,28 @@ func errorReport(n *NVR, name, msg string) model.Report {
 		AVWorkers:       n.Opt.AVWorkers,
 		Error:           msg,
 	}
+}
+
+func alarmsFromDrives(drives []model.Drive) []model.Alarm {
+	alarms := make([]model.Alarm, 0)
+	for _, d := range drives {
+		status := d.Status
+		switch strings.ToLower(strings.TrimSpace(status)) {
+		case "ok", "normal", "sleep", "idle", "unknown", "未知", "":
+			continue
+		}
+		disk := d.Name
+		if disk == "" {
+			disk = "未知"
+		}
+		alarms = append(alarms, model.Alarm{
+			Type:        "硬盘异常",
+			Disk:        disk,
+			Description: "硬盘状态异常,可能已满或故障",
+			Level:       status,
+		})
+	}
+	return alarms
 }
 
 func clamp(v, lo, hi int) int {

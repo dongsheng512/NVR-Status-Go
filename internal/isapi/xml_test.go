@@ -139,3 +139,21 @@ func TestParseXMLDeeplyNestedDescendants(t *testing.T) {
 		t.Fatalf("FindText(.//target) = %q, want deep", got)
 	}
 }
+
+func TestParseXMLRejectsDTDBeyond4KiB(t *testing.T) {
+	doc := "<!--" + strings.Repeat("a", 5000) + "-->\n<!DOCTYPE foo><root/>"
+	_, err := ParseXML([]byte(doc), "test")
+	if !errors.Is(err, ErrDTD) {
+		t.Fatalf("ParseXML err = %v, want ErrDTD", err)
+	}
+}
+
+func TestFindTextMultiChunkAndFirstMatch(t *testing.T) {
+	root := mustParseXML(t, `<root><item><v>a&amp;b<![CDATA[c]]></v></item><item><v>second</v></item></root>`)
+	if got := root.FindText(".//v", "def"); got != "a&bc" {
+		t.Fatalf("FindText = %q, want a&bc", got)
+	}
+	if got := root.FindText(".//item/missing", "def"); got != "def" {
+		t.Fatalf("FindText missing = %q, want def", got)
+	}
+}

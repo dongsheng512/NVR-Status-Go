@@ -86,8 +86,9 @@ type Client struct {
 	cacheMu sync.Mutex
 	cache   map[string]*parseEntry
 
-	tzMu sync.Mutex
-	tz   *time.Location
+	tzMu         sync.Mutex
+	tz           *time.Location
+	tzUnresolved bool
 
 	camerasMu     sync.Mutex
 	camerasLoaded bool
@@ -356,7 +357,7 @@ func (c *Client) doRequest(method, endpoint, body string) (*http.Response, error
 	// themselves were rejected; clear cache and return 401 without doubling
 	// failed auth attempts (which would lock out Hikvision admin accounts).
 	if preAuth != "" && !challenge.Stale && challenge.Nonce == usedNonce {
-		c.clearDigest()
+		c.clearDigest(usedNonce)
 		return resp, nil
 	}
 
@@ -376,7 +377,7 @@ func (c *Client) doRequest(method, endpoint, body string) (*http.Response, error
 	if resp.StatusCode != http.StatusUnauthorized {
 		c.storeDigest(challenge)
 	} else {
-		c.clearDigest()
+		c.clearDigest(challenge.Nonce)
 	}
 	return resp, nil
 }
@@ -401,10 +402,12 @@ func (c *Client) storeDigest(ch *digestChallenge) {
 	c.digestNC = 1
 }
 
-func (c *Client) clearDigest() {
+func (c *Client) clearDigest(nonce string) {
 	c.digestMu.Lock()
-	c.digestCh = nil
-	c.digestNC = 0
+	if c.digestCh != nil && (nonce == "" || c.digestCh.Nonce == nonce) {
+		c.digestCh = nil
+		c.digestNC = 0
+	}
 	c.digestMu.Unlock()
 }
 

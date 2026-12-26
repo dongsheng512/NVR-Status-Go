@@ -50,11 +50,79 @@ func (n *Node) FindText(path, def string) string {
 	if n == nil {
 		return def
 	}
-	matches := n.FindAll(path)
-	if len(matches) == 0 {
+	hit := n.findFirst(path)
+	if hit == nil {
 		return def
 	}
-	return matches[0].Text()
+	return hit.Text()
+}
+
+// findFirst returns the first node matching path without allocating a slice of
+// all matches.
+func (n *Node) findFirst(path string) *Node {
+	if n == nil {
+		return nil
+	}
+	path = strings.TrimSpace(path)
+	if path == "" || path == "." {
+		return n
+	}
+	if rest, ok := strings.CutPrefix(path, ".//"); ok {
+		parts := strings.Split(rest, "/")
+		if len(parts) == 1 {
+			return n.firstDescendant(parts[0])
+		}
+		for _, a := range n.descendants(parts[0]) {
+			if hit := firstChildPath(a, parts[1:]); hit != nil {
+				return hit
+			}
+		}
+		return nil
+	}
+	path = strings.TrimPrefix(path, "./")
+	return firstChildPath(n, strings.Split(path, "/"))
+}
+
+func firstChildPath(n *Node, parts []string) *Node {
+	cur := n
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		var next *Node
+		for _, child := range cur.Children {
+			if child.Tag == part {
+				next = child
+				break
+			}
+		}
+		if next == nil {
+			return nil
+		}
+		cur = next
+	}
+	return cur
+}
+
+func (n *Node) firstDescendant(tag string) *Node {
+	if n == nil {
+		return nil
+	}
+	stack := make([]*Node, 0, len(n.Children))
+	for i := len(n.Children) - 1; i >= 0; i-- {
+		stack = append(stack, n.Children[i])
+	}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur.Tag == tag {
+			return cur
+		}
+		for i := len(cur.Children) - 1; i >= 0; i-- {
+			stack = append(stack, cur.Children[i])
+		}
+	}
+	return nil
 }
 
 // FindAll returns every node matching path. "tag" selects direct children,
@@ -129,8 +197,7 @@ func childrenNamed(parents []*Node, tag string) []*Node {
 }
 
 // ParseXML decodes an XML document into a Node tree. Like the Python client it
-// refuses DOCTYPE/ENTITY declarations (checked in the first 4096 bytes,
-// case-insensitively) and documents larger than 8 MiB.
+// refuses DOCTYPE/ENTITY declarations and documents larger than 8 MiB.
 func ParseXML(data []byte, tag string) (*Node, error) {
 	label := strings.TrimSpace(tag)
 	if label == "" {
@@ -151,23 +218,57 @@ func ParseXML(data []byte, tag string) (*Node, error) {
 }
 
 func checkXMLSafety(data []byte, label string) error {
-	head := data
-	if len(head) > 4096 {
-		head = head[:4096]
-	}
-	lower := bytes.ToLower(head)
-	if bytes.Contains(lower, []byte("<!doctype")) || bytes.Contains(lower, []byte("<!entity")) {
-		return fmt.Errorf("%s含 DOCTYPE/ENTITY, 已拒绝解析: %w", label, ErrDTD)
-	}
 	if len(data) > XMLMaxBytes {
 		return fmt.Errorf("%s响应过大, 已拒绝解析: %w", label, ErrXMLTooLarge)
+	}
+	if containsDTDOrEntity(data) {
+		return fmt.Errorf("%s含 DOCTYPE/ENTITY, 已拒绝解析: %w", label, ErrDTD)
 	}
 	return nil
 }
 
+// containsDTDOrEntity scans the entire document for "<!doctype" or "<!entity"
+// case-insensitively without allocating a lowercased copy.
+func containsDTDOrEntity(data []byte) bool {
+	offset := 0
+	for {
+		idx := bytes.Index(data[offset:], []byte("<!"))
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx + 2
+		rest := data[pos:]
+		if hasFoldPrefixASCII(rest, "doctype") || hasFoldPrefixASCII(rest, "entity") {
+			return true
+		}
+		offset = pos
+	}
+}
+
+func hasFoldPrefixASCII(data []byte, lowerPrefix string) bool {
+	if len(data) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		b := data[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func decodeNode(dec *xml.Decoder) (*Node, error) {
+	type frame struct {
+		node  *Node
+		first string
+		more  *strings.Builder
+	}
 	var root *Node
-	var stack []*Node
+	var stack []frame
 	for {
 		tok, err := dec.Token()
 		if err == io.EOF {
@@ -185,17 +286,34 @@ func decodeNode(dec *xml.Decoder) (*Node, error) {
 				}
 				root = node
 			} else {
-				parent := stack[len(stack)-1]
+				parent := stack[len(stack)-1].node
 				parent.Children = append(parent.Children, node)
 			}
-			stack = append(stack, node)
+			stack = append(stack, frame{node: node})
 		case xml.CharData:
-			if len(stack) > 0 {
-				stack[len(stack)-1].text += string(t)
+			if len(stack) > 0 && len(t) > 0 {
+				top := &stack[len(stack)-1]
+				if top.more != nil {
+					top.more.Write(t)
+				} else if top.first == "" {
+					top.first = string(t)
+				} else {
+					var sb strings.Builder
+					sb.Grow(len(top.first) + len(t))
+					sb.WriteString(top.first)
+					sb.Write(t)
+					top.more = &sb
+				}
 			}
 		case xml.EndElement:
 			if len(stack) == 0 {
 				return nil, errors.New("unexpected end element")
+			}
+			top := &stack[len(stack)-1]
+			if top.more != nil {
+				top.node.text = top.more.String()
+			} else if top.first != "" {
+				top.node.text = top.first
 			}
 			stack = stack[:len(stack)-1]
 		}

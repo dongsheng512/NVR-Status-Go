@@ -224,3 +224,25 @@ func TestSafeFilenameTrimsAfterTruncate(t *testing.T) {
 		t.Fatalf("SafeFilename = %q, want abc", got)
 	}
 }
+
+func TestParseHikTimeCompactOffset(t *testing.T) {
+	got := ParseHikTime("2026-07-29T12:36:13+0800", time.UTC)
+	want := time.Date(2026, 7, 29, 4, 36, 13, 0, time.UTC)
+	if got == nil || !got.Equal(want) {
+		t.Fatalf("ParseHikTime compact = %v, want %v", got, want)
+	}
+}
+
+func TestSafeFilenameSanitizesWindowsReserved(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"CON", "_CON"},
+		{"nul", "_nul"},
+		{"COM1.txt", "_COM1.txt"},
+		{"LPT9", "_LPT9"},
+		{"CONSOLE", "CONSOLE"},
+	} {
+		if got := SafeFilename(tc.in, 40); got != tc.want {
+			t.Fatalf("SafeFilename(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

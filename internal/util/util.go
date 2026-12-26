@@ -210,7 +210,7 @@ func ParseInstantList(value string, daysAgo int, now time.Time) ([]time.Time, er
 	return out, nil
 }
 
-var tzSuffix = regexp.MustCompile(`[+-]\d{2}:\d{2}$`)
+var tzSuffix = regexp.MustCompile(`[+-]\d{2}:?\d{2}$`)
 
 // ParseHikTime parses a Hikvision time string into UTC. A value without a
 // timezone is interpreted in loc (device local wall clock) when loc is set.
@@ -221,7 +221,15 @@ func ParseHikTime(value string, loc *time.Location) *time.Time {
 	}
 	hasZone := strings.HasSuffix(text, "Z") || tzSuffix.MatchString(text)
 	if hasZone {
-		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05Z07:00", "2006-01-02 15:04:05Z07:00"} {
+		for _, layout := range []string{
+			time.RFC3339Nano,
+			time.RFC3339,
+			"2006-01-02T15:04:05Z07:00",
+			"2006-01-02 15:04:05Z07:00",
+			"2006-01-02T15:04:05.999999999-0700",
+			"2006-01-02T15:04:05-0700",
+			"2006-01-02 15:04:05-0700",
+		} {
 			if t, err := time.Parse(layout, text); err == nil {
 				u := t.UTC()
 				return &u
@@ -330,6 +338,12 @@ var unsafeFilename = regexp.MustCompile(`[\\/:*?"<>|\r\n\t]+`)
 var whitespace = regexp.MustCompile(`\s+`)
 var multiUnderscore = regexp.MustCompile(`_+`)
 
+var windowsReservedNames = map[string]struct{}{
+	"CON": {}, "PRN": {}, "AUX": {}, "NUL": {},
+	"COM1": {}, "COM2": {}, "COM3": {}, "COM4": {}, "COM5": {}, "COM6": {}, "COM7": {}, "COM8": {}, "COM9": {},
+	"LPT1": {}, "LPT2": {}, "LPT3": {}, "LPT4": {}, "LPT5": {}, "LPT6": {}, "LPT7": {}, "LPT8": {}, "LPT9": {},
+}
+
 // SafeFilename returns a filesystem-safe fragment.
 func SafeFilename(text string, maxLen int) string {
 	s := strings.TrimSpace(text)
@@ -341,7 +355,20 @@ func SafeFilename(text string, maxLen int) string {
 		s = strings.Trim(string([]rune(s)[:maxLen]), "._")
 	}
 	if s == "" {
-		s = "unknown"
+		return "unknown"
+	}
+	base := s
+	if dot := strings.IndexByte(s, '.'); dot >= 0 {
+		base = s[:dot]
+	}
+	if _, reserved := windowsReservedNames[strings.ToUpper(base)]; reserved {
+		s = "_" + s
+		if maxLen > 0 && len([]rune(s)) > maxLen {
+			s = strings.Trim(string([]rune(s)[:maxLen]), "._")
+			if s == "" {
+				return "unknown"
+			}
+		}
 	}
 	return s
 }

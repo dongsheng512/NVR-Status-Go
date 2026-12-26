@@ -254,24 +254,28 @@ func sortCameras(cameras []model.Camera) {
 
 var (
 	offsetSuffix = regexp.MustCompile(`([+-])(\d{2}):?(\d{2})$`)
-	zoneName     = regexp.MustCompile(`^([A-Za-z]+)?([+-])(\d{1,2}):(\d{2})(?::(\d{2}))?$`)
+	zoneName     = regexp.MustCompile(`^([A-Za-z]+)?([+-])(\d{1,2}):?(\d{2})(?::(\d{2}))?(?:[A-Za-z].*)?$`)
 )
 
 // DeviceLocation resolves the device timezone offset. It first probes
 // /System/time (localTime or Hikvision/POSIX timeZone), then falls back to the
 // currentDeviceTime offset exposed by /System/status, and finally to the local
-// machine timezone. Only successfully parsed offsets are cached, so a transient
-// failure can be retried later.
+// machine timezone. Non-transient unresolved results are negatively cached to
+// avoid repeated locking/parsing; transient failures remain retryable.
 func (c *Client) DeviceLocation() *time.Location {
 	c.tzMu.Lock()
 	defer c.tzMu.Unlock()
 	if c.tz != nil {
 		return c.tz
 	}
+	if c.tzUnresolved {
+		return time.Local
+	}
 	if err := c.CheckCancel(); err != nil {
 		return time.Local
 	}
 
+	transient := false
 	if root, err := c.parse("/System/time", "设备时间", true); err == nil && root != nil {
 		if location := locationFromRawTime(root.FindText("localTime", "")); location != nil {
 			c.tz = location
@@ -281,12 +285,19 @@ func (c *Client) DeviceLocation() *time.Location {
 			c.tz = location
 			return location
 		}
+	} else if isTransient(err) {
+		transient = true
 	}
 	if status, err := c.SystemStatus(); err == nil {
 		if location := locationFromRawTime(status["当前时间"]); location != nil {
 			c.tz = location
 			return location
 		}
+	} else if isTransient(err) {
+		transient = true
+	}
+	if !transient {
+		c.tzUnresolved = true
 	}
 	return time.Local
 }

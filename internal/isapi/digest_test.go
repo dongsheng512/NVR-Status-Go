@@ -299,3 +299,26 @@ func TestDigestFailureDoesNotPoisonCacheOrDoubleRetrySameNonce(t *testing.T) {
 		t.Fatalf("non-stale same-nonce 401 sent %d requests, want 1", got)
 	}
 }
+
+func TestParseDigestChallengeIgnoresQuotedDigestAndHandlesTab(t *testing.T) {
+	if ch, ok := parseDigestChallenge(`Basic realm="Digest foo", nonce="fake"`); ok || ch != nil {
+		t.Fatalf("quoted Digest inside Basic realm should not match, got %+v", ch)
+	}
+	ch, ok := parseDigestChallenge("Basic realm=\"x\", Digest\trealm=\"r\", nonce=\"n1\", qop=\"auth\"")
+	if !ok || ch.Realm != "r" || ch.Nonce != "n1" || ch.Qop != "auth" {
+		t.Fatalf("tab-separated combined Digest challenge failed: ok=%v ch=%+v", ok, ch)
+	}
+}
+
+func TestClearDigestOnlyClearsMatchingNonce(t *testing.T) {
+	c := New(Config{IP: "127.0.0.1"})
+	c.storeDigest(&digestChallenge{Realm: "r", Nonce: "n2", Qop: "auth", Algorithm: "MD5"})
+	c.clearDigest("n1")
+	if ch, _ := c.cachedDigest(); ch == nil || ch.Nonce != "n2" {
+		t.Fatalf("clearDigest(stale nonce) cleared newer cached nonce: %+v", ch)
+	}
+	c.clearDigest("n2")
+	if ch, _ := c.cachedDigest(); ch != nil {
+		t.Fatalf("clearDigest(matching nonce) should clear cache, got %+v", ch)
+	}
+}

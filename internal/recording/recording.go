@@ -167,7 +167,13 @@ func (s *Service) RecordingStatus() ([]model.Record, error) {
 	if err != nil || root.Name == "ResponseStatus" {
 		return []model.Record{}, nil
 	}
-	cameras, _ := s.F.Cameras()
+	cameras, camErr := s.F.Cameras()
+	if camErr != nil {
+		if errors.Is(camErr, util.ErrCancelled) {
+			return nil, camErr
+		}
+		s.log("获取摄像头列表失败，继续检查录像轨道: " + camErr.Error())
+	}
 	nameMap := map[string]string{}
 	onlineMap := map[string]string{}
 	for _, c := range cameras {
@@ -186,7 +192,7 @@ func (s *Service) RecordingStatus() ([]model.Record, error) {
 		recActions := 0
 		modeCount := map[string]int{}
 		for _, a := range actions {
-			if a.FindText("Record", "") == "true" {
+			if strings.EqualFold(strings.TrimSpace(a.FindText("Record", "")), "true") {
 				recActions++
 			}
 			if m := a.FindText("ActionRecordingMode", ""); m != "" {
@@ -271,6 +277,8 @@ func (s *Service) RecordingStatus() ([]model.Record, error) {
 		var wg sync.WaitGroup
 		var cancelErr error
 		var mu sync.Mutex
+		var progMu sync.Mutex
+		completed := 0
 		for w := 0; w < workers; w++ {
 			wg.Add(1)
 			go func() {
@@ -290,6 +298,14 @@ func (s *Service) RecordingStatus() ([]model.Record, error) {
 						return
 					}
 					results[j.idx] = res
+					progMu.Lock()
+					completed++
+					done := completed
+					if done == 1 || done == total || done%max(1, total/25) == 0 {
+						frac := float64(done) / float64(total)
+						s.progress(fmt.Sprintf("近期录像检查 %d/%d", done, total), done, total, "disk", diskLo+(diskHi-diskLo)*frac)
+					}
+					progMu.Unlock()
 				}
 			}()
 		}
@@ -301,7 +317,7 @@ func (s *Service) RecordingStatus() ([]model.Record, error) {
 			if s.F != nil && s.F.Context() != nil {
 				cancelCh = s.F.Context().Done()
 			}
-			for n, idx := range toSearch {
+			for _, idx := range toSearch {
 				if err := s.CheckCancel(); err != nil {
 					mu.Lock()
 					cancelErr = err
@@ -315,11 +331,6 @@ func (s *Service) RecordingStatus() ([]model.Record, error) {
 					cancelErr = util.ErrCancelled
 					mu.Unlock()
 					return
-				}
-				done := n + 1
-				if done == 1 || done == total || done%max(1, total/25) == 0 {
-					frac := float64(done) / float64(total)
-					s.progress(fmt.Sprintf("近期录像检查 %d/%d", done, total), done, total, "disk", diskLo+(diskHi-diskLo)*frac)
 				}
 			}
 		}()
@@ -377,8 +388,22 @@ func mergePhysical(records []model.Record) ([]model.Record, int) {
 			order = append(order, r.Channel)
 			continue
 		}
-		if util.ToInt(r.TrackID, 1<<30) < util.ToInt(cur.TrackID, 1<<30) {
+		curEnabled := cur.RecordingEnabled != nil && *cur.RecordingEnabled
+		rEnabled := r.RecordingEnabled != nil && *r.RecordingEnabled
+		chooseNew := false
+		if rEnabled && !curEnabled {
+			chooseNew = true
+		} else if rEnabled == curEnabled && util.ToInt(r.TrackID, 1<<30) < util.ToInt(cur.TrackID, 1<<30) {
+			chooseNew = true
+		}
+		if chooseNew {
+			if r.HasAudio == nil && cur.HasAudio != nil {
+				r.HasAudio = cur.HasAudio
+			}
 			merged[r.Channel] = r
+		} else if cur.HasAudio == nil && r.HasAudio != nil {
+			cur.HasAudio = r.HasAudio
+			merged[r.Channel] = cur
 		}
 	}
 	out := make([]model.Record, 0, len(merged)+len(unparsed))
@@ -498,6 +523,14 @@ func pickMatches(matches []*xmlnode.Node, now time.Time, loc *time.Location, gra
 	return covers, latest, bestURI, bestS, bestE
 }
 
+var xmlEscaper = strings.NewReplacer(
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+	`"`, "&quot;",
+	"'", "&apos;",
+)
+
 func (s *Service) cmsearchPage(trackID string, start, end time.Time, maxResults, position int) (int, []*xmlnode.Node, int, bool, error) {
 	startS := start.UTC().Format("2006-01-02T15:04:05Z")
 	endS := end.UTC().Format("2006-01-02T15:04:05Z")
@@ -516,7 +549,7 @@ func (s *Service) cmsearchPage(trackID string, start, end time.Time, maxResults,
   </timeSpanList>
   <maxResults>%d</maxResults>
   <searchResultPostion>%d</searchResultPostion>
-</CMSearchDescription>`, searchID, trackID, startS, endS, maxResults, max(0, position))
+</CMSearchDescription>`, searchID, xmlEscaper.Replace(trackID), startS, endS, maxResults, max(0, position))
 
 	text, err := s.F.Post("/ContentMgmt/search", body)
 	if err != nil {
@@ -772,8 +805,11 @@ func (s *Service) SearchTrackInRange(trackID string, start, end time.Time) Searc
 	qStart := start.Add(-5 * time.Minute)
 	qEnd := end.Add(5 * time.Minute)
 	matches, err := s.cmsearchCollect(trackID, qStart, qEnd)
-	if errors.Is(err, util.ErrCancelled) {
-		return SearchResult{Err: util.ErrCancelled}
+	if err != nil {
+		if errors.Is(err, util.ErrCancelled) {
+			return SearchResult{Err: util.ErrCancelled}
+		}
+		return SearchResult{Detail: "检索失败", Err: err}
 	}
 	if len(matches) == 0 {
 		return SearchResult{Detail: "繁忙时段无录像片段"}

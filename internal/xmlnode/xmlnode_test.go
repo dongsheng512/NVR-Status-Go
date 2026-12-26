@@ -1,6 +1,9 @@
 package xmlnode
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 const sample = `<?xml version="1.0"?>
 <ResponseStatus xmlns="http://www.hikvision.com/ver20/XMLSchema">
@@ -56,5 +59,19 @@ func TestRejectsOversize(t *testing.T) {
 	big := "<a>" + string(make([]byte, maxXMLBytes+10)) + "</a>"
 	if _, err := Parse(big); err == nil {
 		t.Fatal("expected error for oversize")
+	}
+}
+
+func TestParseStripsBOMAndRejectsDTDBeyond4KiB(t *testing.T) {
+	n, err := Parse("\xef\xbb\xbf<root><id>1</id></root>")
+	if err != nil {
+		t.Fatalf("Parse BOM xml: %v", err)
+	}
+	if got := n.FindText("id", ""); got != "1" {
+		t.Fatalf("id = %q, want 1", got)
+	}
+	doc := "<!--" + strings.Repeat("a", 5000) + "-->\n<!ENTITY x 'y'><root/>"
+	if _, err := Parse(doc); err == nil {
+		t.Fatal("expected error for ENTITY beyond 4 KiB")
 	}
 }

@@ -105,7 +105,7 @@ func (s *Service) StorageStatus() ([]model.Drive, error) {
 	}
 	var drives []model.Drive
 	for _, hdd := range root.FindAll(".//hdd") {
-		capacity := util.ToInt(hdd.FindText("capacity", ""), 0)
+		capacity, _ := strconv.ParseInt(strings.TrimSpace(hdd.FindText("capacity", "")), 10, 64)
 		freeRaw := strings.TrimSpace(hdd.FindText("freeSpace", ""))
 		usage := "未知"
 		capacityTB := "未知"
@@ -113,7 +113,7 @@ func (s *Service) StorageStatus() ([]model.Drive, error) {
 		usedTB := "未知"
 		if capacity > 0 {
 			capacityTB = fmt.Sprintf("%.1f", float64(capacity)/1024/1024)
-			if free, err := strconv.Atoi(freeRaw); err == nil && free >= 0 && free <= capacity {
+			if free, err := strconv.ParseInt(freeRaw, 10, 64); err == nil && free >= 0 && free <= capacity {
 				used := capacity - free
 				pct := float64(used) / float64(capacity) * 100
 				usage = fmt.Sprintf("%.1f%%", pct)
@@ -151,9 +151,12 @@ func (s *Service) DiskOverwriteStatus(drives []model.Drive) model.DiskOverwrite 
 	}
 	for _, ep := range endpoints {
 		if err := s.CheckCancel(); err != nil {
-			break
+			return model.DiskOverwrite{Label: "未知", Detail: "巡检已取消"}
 		}
 		text, err := s.getQuiet(ep)
+		if errors.Is(err, util.ErrCancelled) {
+			return model.DiskOverwrite{Label: "未知", Detail: "巡检已取消"}
+		}
 		if err != nil || strings.TrimSpace(text) == "" {
 			continue
 		}
@@ -169,6 +172,9 @@ func (s *Service) DiskOverwriteStatus(drives []model.Drive) model.DiskOverwrite 
 			return model.DiskOverwrite{Enabled: &enabled, Label: label,
 				Detail: fmt.Sprintf("ISAPI %s · <%s>=%s", ep, tag, raw), Source: ep}
 		}
+	}
+	if err := s.CheckCancel(); err != nil {
+		return model.DiskOverwrite{Label: "未知", Detail: "巡检已取消"}
 	}
 	if drives == nil {
 		drives, _ = s.StorageStatus()
@@ -265,9 +271,10 @@ func parseStrategy(val string) (bool, bool) {
 		return false, false
 	}
 	if strings.Contains(val, "覆盖") || strings.Contains(val, "循环") {
-		if strings.Contains(val, "不") || strings.Contains(val, "禁止") || strings.Contains(val, "停止") ||
-			strings.Contains(val, "未") || strings.Contains(val, "关") || strings.Contains(val, "无") {
-			return false, true
+		for _, neg := range []string{"不", "禁止", "停止", "停录", "未开启", "未启用", "未打开", "未开", "关闭", "已关", "关机", "无覆盖", "无循环"} {
+			if strings.Contains(val, neg) {
+				return false, true
+			}
 		}
 		return true, true
 	}

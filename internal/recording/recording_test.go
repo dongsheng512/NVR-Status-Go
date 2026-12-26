@@ -405,3 +405,76 @@ func TestRecordingStatusPropagatesCancelOnLastTrack(t *testing.T) {
 		t.Fatalf("RecordingStatus err = %v, want util.ErrCancelled", err)
 	}
 }
+
+type errSearchFetcher struct {
+	fakeFetcher
+	searchErr error
+}
+
+func (f *errSearchFetcher) Post(endpoint, body string) (string, error) {
+	return "", f.searchErr
+}
+
+func TestMergePhysicalPrefersEnabledAndPreservesAudio(t *testing.T) {
+	f, tr := false, true
+	recs := []model.Record{
+		{Channel: "1", TrackID: "101", RecordingEnabled: &f, HasAudio: &tr},
+		{Channel: "1", TrackID: "102", RecordingEnabled: &tr, HasAudio: nil},
+	}
+	out, merged := mergePhysical(recs)
+	if merged != 1 || len(out) != 1 {
+		t.Fatalf("merged=%d len=%d, want 1/1", merged, len(out))
+	}
+	if out[0].TrackID != "102" {
+		t.Fatalf("kept TrackID=%s, want enabled 102", out[0].TrackID)
+	}
+	if out[0].HasAudio == nil || !*out[0].HasAudio {
+		t.Fatalf("HasAudio was not preserved from sibling track: %+v", out[0].HasAudio)
+	}
+}
+
+func TestSearchTrackInRangePropagatesNonCancelError(t *testing.T) {
+	boom := errors.New("boom")
+	s := &Service{F: &errSearchFetcher{searchErr: boom}}
+	now := time.Now()
+	res := s.SearchTrackInRange("101", now.Add(-time.Minute), now)
+	if !errors.Is(res.Err, boom) || res.Detail != "检索失败" {
+		t.Fatalf("SearchTrackInRange = %+v, want Err=boom Detail=检索失败", res)
+	}
+}
+
+func TestCMSSearchEscapesTrackIDAndCaseInsensitiveRecord(t *testing.T) {
+	var seenBody string
+	f := &capturePostFetcher{
+		get: map[string]string{
+			"/ContentMgmt/record/tracks": `<TrackList><Track><id>101</id><Channel>101</Channel><Actions><Record>TRUE</Record></Actions></Track></TrackList>`,
+		},
+		onPost: func(_, body string) (string, error) {
+			seenBody = body
+			return `<CMSearchResult><totalMatches>0</totalMatches></CMSearchResult>`, nil
+		},
+	}
+	s := &Service{F: f, LookbackMinutes: 60}
+	recs, err := s.RecordingStatus()
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("RecordingStatus = (%d, %v)", len(recs), err)
+	}
+	if recs[0].RecordingEnabled == nil || !*recs[0].RecordingEnabled {
+		t.Fatalf("case-insensitive <Record>TRUE</Record> should enable recording")
+	}
+	_, _, _, _, _ = s.cmsearchPage("101<x>&y", time.Now().Add(-time.Minute), time.Now(), 40, 0)
+	if !strings.Contains(seenBody, "<trackID>101&lt;x&gt;&amp;y</trackID>") {
+		t.Fatalf("trackID was not XML-escaped in body: %s", seenBody)
+	}
+}
+
+type capturePostFetcher struct {
+	get    map[string]string
+	onPost func(endpoint, body string) (string, error)
+}
+
+func (c *capturePostFetcher) Get(ep string) (string, error)        { return c.get[ep], nil }
+func (c *capturePostFetcher) Post(ep, body string) (string, error) { return c.onPost(ep, body) }
+func (c *capturePostFetcher) DeviceLocation() *time.Location       { return time.UTC }
+func (c *capturePostFetcher) Cameras() ([]model.Camera, error)     { return nil, nil }
+func (c *capturePostFetcher) Context() context.Context             { return context.Background() }
