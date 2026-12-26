@@ -265,21 +265,12 @@ func (a *App) logSection() {
 	ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 		ui.Text("日志").Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(s.Palette.TextMuted))
 		ui.Spacer()
-		ui.Show(func() bool {
-			return len(a.logs.Get()) > 0 && a.logList != nil && !a.logList.AtEnd()
-		}, func() {
-			ui.Button("回到底部").Style(s.FontSize(10)).OnClick(func() {
-				if a.logList != nil {
-					a.logList.ScrollToEnd()
-				}
-			})
-		})
 		ui.Button("复制").Style(s.FontSize(10)).OnClick(func() {
 			c.WriteClipboard(a.logText())
 			c.Toast("日志已复制")
 		})
 		ui.Button("清空").Style(s.FontSize(10)).OnClick(func() {
-			a.logs.Set(nil)
+			a.clearLogs()
 		})
 	})
 
@@ -290,13 +281,27 @@ func (a *App) logSection() {
 				s.TextColor(logColor(e.Level)),
 				s.SingleLine(true),
 			)
-		}).FollowEnd()
+		}).RowHeight(18).FollowEnd()
 		a.logList = l
+		ui.OnCleanup(func() {
+			if a.logList == l {
+				a.logList = nil
+			}
+		})
 		l.Label("巡检日志").
 			Style(s.Grow(1), s.Font("monospace"), s.BreakAll(true)).
 			Children(func() {
 				ui.Text("巡检日志会显示在这里").Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
 			})
+		ui.Show(func() bool {
+			return len(a.logs.Get()) > 0 && !l.AtEnd()
+		}, func() {
+			ui.Row().Style(s.Justify(s.End)).Children(func() {
+				ui.Button("回到底部").Style(s.FontSize(10)).OnClick(func() {
+					l.ScrollToEnd()
+				})
+			})
+		})
 	}, func() {
 		ui.Spacer().Style(s.Grow(1))
 	})
@@ -332,9 +337,9 @@ func statusColor(status string) s.Color {
 	switch status {
 	case "正常", "良好", "在线", "是":
 		return s.Palette.Success
-	case "警告", "未知", "跳过":
+	case "警告", "未知", "跳过", "未确认":
 		return s.Palette.Warning
-	case "异常", "严重", "离线", "否", "未配置":
+	case "异常", "严重", "离线", "否", "未配置", "失败":
 		return s.Palette.Danger
 	default:
 		return s.Palette.TextMuted
@@ -342,6 +347,7 @@ func statusColor(status string) s.Color {
 }
 
 func (a *App) logText() string {
+	a.flushLogsSync()
 	var b strings.Builder
 	for _, l := range a.logs.Peek() {
 		fmt.Fprintln(&b, l.Text)

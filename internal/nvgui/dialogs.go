@@ -15,6 +15,7 @@ import (
 	"nvrstatus/internal/export"
 	"nvrstatus/internal/history"
 	"nvrstatus/internal/model"
+	"nvrstatus/internal/util"
 )
 
 // dialogs mounts every modal/alert the app can show once inside View.
@@ -187,7 +188,7 @@ func (a *App) settingsDialog() {
 			})
 			ui.Spacer()
 			ui.PrimaryButton("完成").Style(s.MinWidth(90)).OnClick(func() {
-				a.saveProfile()
+				// ui.Watch on a.settingsOpen persists once as the dialog closes.
 				a.settingsOpen.Set(false)
 				if a.scanning.Peek() || a.singleCheck.Peek() {
 					c.Toast("设置已保存，修改在下一次巡检生效")
@@ -870,7 +871,12 @@ func (a *App) loadHistoryByPath(path string) {
 		a.logf("读取历史报告失败", "error")
 		return
 	}
-	a.scanSeq++
+	a.cancelRunning()
+	a.nextScanSeq()
+	a.scanning.Set(false)
+	a.singleCheck.Set(false)
+	a.closeScanDone()
+	a.warnExpanded.Set(false)
 	reps := []model.Report{*rep}
 	a.report.Set(rep)
 	a.reports.Set(reps)
@@ -891,7 +897,7 @@ func (a *App) exportHistoryCSVByPath(path string) {
 		a.logf("读取历史报告失败", "error")
 		return
 	}
-	a.exportReportCSV(rep, rep.DeviceName+"-history.csv")
+	a.exportReportCSV(rep, util.SafeFilename(rep.DeviceName, 60)+"-history.csv")
 }
 
 // ---- export ---------------------------------------------------------------
@@ -901,7 +907,7 @@ func (a *App) exportCurrentCSV() {
 	if rep == nil {
 		return
 	}
-	a.exportReportCSV(rep, rep.DeviceName+"-"+rep.IP+".csv")
+	a.exportReportCSV(rep, util.SafeFilename(rep.DeviceName, 60)+"-"+util.SafeFilename(rep.IP, 60)+".csv")
 }
 
 func (a *App) exportCurrentTXT() {
@@ -912,7 +918,7 @@ func (a *App) exportCurrentTXT() {
 	go func() {
 		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
 			Title:       "导出 TXT 报告",
-			DefaultPath: rep.DeviceName + "-" + rep.IP + ".txt",
+			DefaultPath: util.SafeFilename(rep.DeviceName, 60) + "-" + util.SafeFilename(rep.IP, 60) + ".txt",
 			Filters:     []mygo.FileFilter{{Name: "Text", Extensions: []string{"txt"}}},
 		})
 		if err != nil || path == "" {

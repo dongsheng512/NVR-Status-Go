@@ -173,6 +173,7 @@ func (a *App) selectReport(label string) {
 	for i := range reps {
 		if reportChoiceLabel(reps[i], reps) == label || reps[i].DeviceName == label {
 			rep := reps[i]
+			a.warnExpanded.Set(false)
 			a.report.Set(&rep)
 			a.resultDevice.Set(reportChoiceLabel(rep, reps))
 			if m := a.diffs.Peek(); m != nil {
@@ -251,18 +252,27 @@ func collectNotices(r *model.Report) (title string, hasAlarms bool, items []noti
 	return title, hasAlarms, items
 }
 
+type noticeSummary struct {
+	title     string
+	hasAlarms bool
+	items     []noticeItem
+}
+
 func (a *App) warnSection() {
+	notices := ui.NewMemoFunc(func() noticeSummary {
+		title, hasAlarms, items := collectNotices(a.report.Get())
+		return noticeSummary{title: title, hasAlarms: hasAlarms, items: items}
+	}, nil)
+
 	ui.Show(func() bool {
-		r := a.report.Get()
-		return r != nil && (len(r.Health.Warnings)+len(r.Alarms)) > 0
+		return len(notices.Get().items) > 0
 	}, func() {
 		ui.Column().Style(
 			s.Padding(10),
 			s.Gap(4),
 			s.Radius(8),
 			s.Dynamic(func() s.Attr {
-				r := a.report.Get()
-				if r != nil && len(r.Alarms) > 0 {
+				if notices.Get().hasAlarms {
 					return s.Background(s.Palette.Danger.Alpha(0.10))
 				}
 				return s.Background(s.Palette.Warning.Alpha(0.12))
@@ -270,14 +280,12 @@ func (a *App) warnSection() {
 		).Children(func() {
 			ui.Row().Style(s.Align(s.Center)).Children(func() {
 				ui.Text(func() string {
-					title, _, _ := collectNotices(a.report.Get())
-					return title
+					return notices.Get().title
 				}).Style(
 					s.FontSize(12),
 					s.FontWeight(s.Bold),
 					s.Dynamic(func() s.Attr {
-						r := a.report.Get()
-						if r != nil && len(r.Alarms) > 0 {
+						if notices.Get().hasAlarms {
 							return s.TextColor(s.Palette.Danger)
 						}
 						return s.TextColor(s.Palette.Warning)
@@ -285,15 +293,14 @@ func (a *App) warnSection() {
 				)
 				ui.Spacer()
 				ui.Show(func() bool {
-					_, _, items := collectNotices(a.report.Get())
-					return len(items) > 2
+					return len(notices.Get().items) > 2
 				}, func() {
 					ui.Button(func() string {
-						_, _, items := collectNotices(a.report.Get())
+						n := len(notices.Get().items)
 						if a.warnExpanded.Get() {
 							return "收起"
 						}
-						return fmt.Sprintf("展开全部 (%d)", len(items))
+						return fmt.Sprintf("展开全部 (%d)", n)
 					}).Style(s.FontSize(10)).OnClick(func() {
 						a.warnExpanded.Set(!a.warnExpanded.Peek())
 					})
@@ -301,7 +308,7 @@ func (a *App) warnSection() {
 			})
 
 			ui.Dynamic(func() {
-				_, _, items := collectNotices(a.report.Get())
+				items := notices.Get().items
 				if len(items) == 0 {
 					return
 				}
@@ -698,6 +705,15 @@ func (a *App) channelTable() {
 			detailCol := len(cols) - 1
 
 			ui.Table(recordsMemo, recordKey, cols, func(r model.Record, col int) {
+				if col == detailCol {
+					summary := recordDetailSummary(r, deep)
+					colColor := s.Palette.TextMuted
+					if rowIsProblem(r, deep) && summary != "" {
+						colColor = s.Palette.Warning
+					}
+					ui.Text(summary).Style(s.FontSize(10), s.TextColor(colColor), s.SingleLine(true))
+					return
+				}
 				switch col {
 				case 0:
 					ui.Text(r.Channel).Style(s.SingleLine(true), s.FontFeatures("tnum"))
@@ -712,20 +728,17 @@ func (a *App) channelTable() {
 					lbl := audioLabel(r.HasAudio)
 					ui.Text(lbl).Style(s.TextColor(statusColor(lbl)))
 				case 5:
-					ui.Text(statusOr(r.RecordingOK, model.StatusUnknown)).Style(s.TextColor(statusColor(r.RecordingOK)))
+					lbl := statusOr(r.RecordingOK, model.StatusUnknown)
+					ui.Text(lbl).Style(s.TextColor(statusColor(lbl)))
 				case 6:
-					ui.Text(statusOr(r.DiskStatus, model.StatusUnknown)).Style(s.TextColor(statusColor(r.DiskStatus)))
-				case detailCol:
-					summary := recordDetailSummary(r, deep)
-					colColor := s.Palette.TextMuted
-					if rowIsProblem(r, deep) && summary != "" {
-						colColor = s.Palette.Warning
-					}
-					ui.Text(summary).Style(s.FontSize(10), s.TextColor(colColor), s.SingleLine(true))
+					lbl := statusOr(r.DiskStatus, model.StatusUnknown)
+					ui.Text(lbl).Style(s.TextColor(statusColor(lbl)))
 				case 7:
-					ui.Text(statusOr(r.VideoProbe, model.StatusSkip)).Style(s.TextColor(statusColor(r.VideoProbe)))
+					lbl := statusOr(r.VideoProbe, model.StatusSkip)
+					ui.Text(lbl).Style(s.TextColor(statusColor(lbl)))
 				case 8:
-					ui.Text(statusOr(r.AudioProbe, model.StatusSkip)).Style(s.TextColor(statusColor(r.AudioProbe)))
+					lbl := statusOr(r.AudioProbe, model.StatusSkip)
+					ui.Text(lbl).Style(s.TextColor(statusColor(lbl)))
 				}
 			}).Sort(a.tableSort).
 				Select(a.selectedRecKey).
@@ -776,7 +789,10 @@ func statusRank(st string) int {
 }
 
 func recordDetailSummary(r model.Record, deep bool) string {
-	if deep && r.ProbeDetail != "" && (r.VideoProbe != model.StatusOK || r.AudioProbe != model.StatusOK) {
+	probeIssue := func(v string) bool {
+		return v != "" && v != model.StatusOK && v != model.StatusSkip
+	}
+	if deep && r.ProbeDetail != "" && (probeIssue(r.VideoProbe) || probeIssue(r.AudioProbe)) {
 		return r.ProbeDetail
 	}
 	if r.DiskStatus != "" && r.DiskStatus != model.StatusOK && r.DiskStatus != model.StatusSkip && r.DiskDetail != "" {
@@ -933,9 +949,10 @@ func (a *App) detailModal() {
 		ui.Row().Style(s.Align(s.Center)).Children(func() {
 			ui.Text(fmt.Sprintf("通道 %s · %s", r.Channel, r.Name)).Style(s.FontSize(15), s.FontWeight(s.Bold))
 			ui.Spacer()
-			ui.Text(statusOr(r.RecordingOK, model.StatusUnknown)).Style(
+			recLbl := statusOr(r.RecordingOK, model.StatusUnknown)
+			ui.Text(recLbl).Style(
 				s.FontSize(12),
-				s.TextColor(statusColor(r.RecordingOK)),
+				s.TextColor(statusColor(recLbl)),
 			)
 		})
 		ui.Form(func() {
@@ -943,9 +960,12 @@ func (a *App) detailModal() {
 			detailRow("录像模式", emptyDash(r.RecordingMode), s.Palette.Text)
 			detailRow("录像时段", emptyDash(r.RecordingSchedule), s.Palette.Text)
 			detailRow("含音频配置", audioLabel(r.HasAudio), statusColor(audioLabel(r.HasAudio)))
-			detailRow("落盘状态", statusOr(r.DiskStatus, "—")+" · "+emptyDash(r.DiskDetail), statusColor(r.DiskStatus))
-			detailRow("视频抽检", statusOr(r.VideoProbe, "—"), statusColor(r.VideoProbe))
-			detailRow("音频抽检", statusOr(r.AudioProbe, "—"), statusColor(r.AudioProbe))
+			diskLbl := statusOr(r.DiskStatus, "—")
+			detailRow("落盘状态", diskLbl+" · "+emptyDash(r.DiskDetail), statusColor(diskLbl))
+			videoLbl := statusOr(r.VideoProbe, "—")
+			detailRow("视频抽检", videoLbl, statusColor(videoLbl))
+			audioLbl := statusOr(r.AudioProbe, "—")
+			detailRow("音频抽检", audioLbl, statusColor(audioLbl))
 			if r.ProbeDetail != "" {
 				detailRow("抽检详情", r.ProbeDetail, s.Palette.TextMuted)
 			}
