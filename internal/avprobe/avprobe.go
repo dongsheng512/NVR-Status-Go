@@ -869,10 +869,23 @@ var noMappedStreamPatterns = []string{
 	"output file does not contain any stream",
 }
 
-var rtspAuthErrRe = regexp.MustCompile(`(?i)\b401\b|unauthorized|authentication failed|authorization failed`)
+var (
+	urlInTextRe    = regexp.MustCompile(`(?i)\b(?:rtsp|rtsps|http|https)://\S+`)
+	rtspAuthErrRe  = regexp.MustCompile(`(?i)(?:(?:failed|returned|status|rtsp/\d\.\d|http/\d\.\d)\s*:?\s*401\b|\b401\s*\(?\s*unauthorized|unauthorized|authentication failed|authorization failed)`)
+	rtsp400ErrRe   = regexp.MustCompile(`(?i)(?:(?:failed|returned|status|rtsp/\d\.\d|http/\d\.\d)\s*:?\s*400\b|\b400\s*\(?\s*bad request|bad request)`)
+	rtsp404ErrRe   = regexp.MustCompile(`(?i)(?:(?:failed|returned|status|rtsp/\d\.\d|http/\d\.\d)\s*:?\s*404\b|\b404\s*\(?\s*not found|not found)`)
+)
+
+// stripURLs removes embedded RTSP/HTTP URLs before matching numeric status
+// codes against ffmpeg stderr, so a Hikvision track path such as
+// "/Streaming/tracks/401/" (channel 4) or URL-encoded credentials cannot
+// masquerade as an RTSP 401/400/404 response.
+func stripURLs(text string) string {
+	return urlInTextRe.ReplaceAllString(text, "")
+}
 
 func isRTSPAuthError(text string) bool {
-	return rtspAuthErrRe.MatchString(text)
+	return rtspAuthErrRe.MatchString(stripURLs(text))
 }
 
 func stderrNoMappedStream(text string) bool {
@@ -1315,15 +1328,16 @@ func (s *Service) probeTrackAV(trackID, playbackURI string, segStart, segEnd *ti
 		res.AudioProbe = model.StatusSkip
 		lastErr := pull.LastErr
 		hint := ""
-		low := strings.ToLower(lastErr)
+		cleanErr := stripURLs(lastErr)
+		low := strings.ToLower(cleanErr)
 		switch {
 		case strings.Contains(lastErr, "超时") || strings.Contains(low, "timeout"):
 			hint = "；回放视频轨超时(已试原URI/local/utc)。请检查该通道回放服务"
-		case strings.Contains(low, "400") || strings.Contains(low, "bad request"):
+		case rtsp400ErrRe.MatchString(cleanErr):
 			hint = "；多为回放时间窗无效(时区/段外)。已尝试 local/utc 改写与原URI回退"
-		case strings.Contains(low, "401") || strings.Contains(low, "unauthor"):
+		case isRTSPAuthError(cleanErr):
 			hint = "；鉴权失败，请核对账号密码"
-		case strings.Contains(low, "404"):
+		case rtsp404ErrRe.MatchString(cleanErr):
 			hint = "；回放资源不存在，通道可能无该时段录像"
 		}
 		res.Detail = fmt.Sprintf("短时拉流失败(%s)%s", truncateRunes(maskCredentials(lastErr), 100), hint)

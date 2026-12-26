@@ -1366,6 +1366,96 @@ exit 1
 	}
 }
 
+func TestIsRTSPAuthErrorIgnoresTrack401InURL(t *testing.T) {
+	// Channel 4 on Hikvision NVRs has track ID 401 (/Streaming/tracks/401/).
+	// When the first candidate fails on port 80 with ffmpeg printing the input
+	// URL in stderr, isRTSPAuthError must not falsely treat /tracks/401/ as an
+	// RTSP 401 Unauthorized error and abort the @554 fallback.
+	port80Stderr := `[in#0 @ 0x7622c14000] Error opening input: Invalid data found when processing input
+Error opening input file rtsp://admin:pass@192.0.2.10:80/Streaming/tracks/401/?starttime=20261226T112337Z&endtime=20261226T131940Z.
+Error opening input files: Invalid data found when processing input`
+	if isRTSPAuthError(port80Stderr) {
+		t.Fatalf("falsely flagged track 401 URL as RTSP auth error")
+	}
+	if isRTSPAuthError("Error opening input file rtsp://admin:unauthorized401@192.0.2.10:80/Streaming/tracks/401/") {
+		t.Fatalf("falsely flagged credentials/URL text as RTSP auth error")
+	}
+	if isRTSPAuthError("read 401 packets before EOF") {
+		t.Fatalf("falsely flagged bare number 401 as RTSP auth error")
+	}
+	for _, real401 := range []string{
+		"method DESCRIBE failed: 401 Unauthorized",
+		"[in#0 @ 0x1] method DESCRIBE failed: 401 (Unauthorized)",
+		"Error opening input: Server returned 401 Unauthorized (authorization failed)",
+		"RTSP/1.0 401",
+		"method SETUP failed: 401",
+		"Authentication failed",
+	} {
+		if !isRTSPAuthError(real401) {
+			t.Fatalf("missed real RTSP 401 error: %q", real401)
+		}
+	}
+	// 400/404 status matchers must also ignore embedded URLs (e.g. /tracks/404/
+	// or starttime=20261226T140000Z) while matching real RTSP status errors.
+	urlWithCodes := stripURLs("Failed to open input: rtsp://admin:pw@192.0.2.10:80/Streaming/tracks/404/?starttime=20261226T140000Z&endtime=20261226T140100Z")
+	if rtsp400ErrRe.MatchString(urlWithCodes) || rtsp404ErrRe.MatchString(urlWithCodes) || isRTSPAuthError(urlWithCodes) {
+		t.Fatalf("status matchers falsely matched stripped URL text: %q", urlWithCodes)
+	}
+	if !rtsp400ErrRe.MatchString(stripURLs("Error opening input files: Server returned 400 Bad Request")) {
+		t.Fatal("rtsp400ErrRe missed real 400 Bad Request")
+	}
+	if !rtsp404ErrRe.MatchString(stripURLs("Error opening input files: Server returned 404 Not Found")) {
+		t.Fatal("rtsp404ErrRe missed real 404 Not Found")
+	}
+}
+
+func TestPullRTSPMapTrack401FallsBackToPort554(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake_ffmpeg_track401")
+	body := `#!/bin/sh
+prev=""
+inp=""
+out=""
+for a in "$@"; do
+  [ "$prev" = "-i" ] && inp="$a"
+  prev="$a"
+  out="$a"
+done
+case "$inp" in
+  *:80/*)
+    echo "[in#0 @ 0x1] Error opening input: Invalid data found when processing input" >&2
+    echo "Error opening input file $inp." >&2
+    echo "Error opening input files: Invalid data found when processing input" >&2
+    exit 183
+    ;;
+  *:554/*)
+    dd if=/dev/zero of="$out" bs=1024 count=16 2>/dev/null
+    exit 0
+    ;;
+esac
+exit 1
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write fake script: %v", err)
+	}
+	tmp := filepath.Join(dir, "out.mkv")
+	s := &Service{AVSeconds: 6, Username: "admin", Password: "pw"}
+	cands := sortCandidates(s.buildShortRTSPCandidates(
+		"rtsp://192.0.2.10:80/Streaming/tracks/401/?starttime=20260910T140000Z&endtime=20260910T150000Z&name=0001&size=999999",
+		nil, nil, 6, nil, nil,
+	))
+	res, err := s.pullRTSPMap(script, cands, tmp, "0:v:0", 6, nil, pullOptions{MinOK: 8 * 1024, PartialOK: 24 * 1024})
+	if err != nil {
+		t.Fatalf("pullRTSPMap err = %v", err)
+	}
+	if res.Status != "ok" {
+		t.Fatalf("Status = %q, want ok (lastErr=%q)", res.Status, res.LastErr)
+	}
+	if res.Used == nil || !strings.HasSuffix(res.Used.Label, "@554") {
+		t.Fatalf("Used = %+v, want @554 fallback candidate", res.Used)
+	}
+}
+
 func TestComputeClipWindowNotInvertedWhenURIAfterCutoff(t *testing.T) {
 	now := time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC)
 	s := &Service{Now: func() time.Time { return now }}
