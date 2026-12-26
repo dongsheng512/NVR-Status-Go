@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -317,6 +318,37 @@ func TestExportTXTSynthesizesDefaultSummary(t *testing.T) {
 	for _, want := range []string{"NVR 巡检报告 · NVR-1 (10.0.0.1)", "DS-7616", "健康状态: 良好", "通道 2 离线", "C", "【通道明细】"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("synthesized TXT missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestExportAtomicModeAndNoLeftoverTemps(t *testing.T) {
+	dir := t.TempDir()
+	csvPath := filepath.Join(dir, "out.csv")
+	txtPath := filepath.Join(dir, "out.txt")
+	rep := sampleReport()
+	if err := ExportCSV(csvPath, rep); err != nil {
+		t.Fatal(err)
+	}
+	if err := ExportTXT(txtPath, rep, ""); err != nil {
+		t.Fatal(err)
+	}
+	temps, err := filepath.Glob(filepath.Join(dir, ".nvr-export-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(temps) != 0 {
+		t.Fatalf("temp files left behind: %#v", temps)
+	}
+	if runtime.GOOS != "windows" {
+		for _, p := range []string{csvPath, txtPath} {
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("%s mode = %o, want 600", p, info.Mode().Perm())
+			}
 		}
 	}
 }

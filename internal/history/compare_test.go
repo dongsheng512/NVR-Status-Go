@@ -75,3 +75,26 @@ func TestCompareSkipsChannelDiffOnErrorReport(t *testing.T) {
 		t.Fatalf("error report should not mark prior issues resolved: %+v", d)
 	}
 }
+
+func TestDiffHasChangesMatchesSummaryAndChecksDiskStatus(t *testing.T) {
+	d := Diff{HealthBefore: "", HealthAfter: model.StatusOK}
+	if d.HasChanges() {
+		t.Fatalf("HasChanges() = true when HealthBefore is empty; Summary() = %q", d.Summary())
+	}
+	if d.Summary() != "与上次相比无变化" {
+		t.Fatalf("Summary() = %q", d.Summary())
+	}
+
+	prev := model.Report{
+		Health:  model.HealthSummary{Status: "良好"},
+		Records: []model.Record{{Channel: "1", TrackID: "101", Name: "门口", Online: "true", RecordingOK: model.StatusOK, DiskStatus: model.StatusOK}},
+	}
+	cur := model.Report{
+		Health:  model.HealthSummary{Status: "警告"},
+		Records: []model.Record{{Channel: "1", TrackID: "101", Name: "门口", Online: "true", RecordingOK: model.StatusOK, DiskStatus: model.StatusBad}},
+	}
+	diff := Compare(prev, cur)
+	if len(diff.NewIssues) != 1 || !diff.HasChanges() {
+		t.Fatalf("expected DiskStatus issue to be detected, got %+v", diff)
+	}
+}

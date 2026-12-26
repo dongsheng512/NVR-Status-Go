@@ -22,7 +22,7 @@ type Diff struct {
 
 // HasChanges reports whether anything worth showing changed.
 func (d Diff) HasChanges() bool {
-	return d.HealthBefore != d.HealthAfter || len(d.NewIssues) > 0 || len(d.Resolved) > 0
+	return (d.HealthBefore != "" && d.HealthBefore != d.HealthAfter) || len(d.NewIssues) > 0 || len(d.Resolved) > 0
 }
 
 // Summary is a compact human sentence for the GUI/CLI.
@@ -85,7 +85,7 @@ func LatestForDeviceExcept(ip, skipPath string) (*model.Report, error) {
 	}
 	sort.Slice(cands, func(i, j int) bool {
 		if cands[i].modTime.Equal(cands[j].modTime) {
-			return cands[i].path > cands[j].path
+			return compareReportNamesDesc(filepath.Base(cands[i].path), filepath.Base(cands[j].path))
 		}
 		return cands[i].modTime.After(cands[j].modTime)
 	})
@@ -164,6 +164,9 @@ func recordKey(r model.Record) string {
 func recordIssue(r model.Record) (bool, string) {
 	if r.RecordingOK != "" && r.RecordingOK != model.StatusOK && r.RecordingOK != model.StatusSkip {
 		return true, "录像 " + r.RecordingOK
+	}
+	if r.DiskStatus != "" && r.DiskStatus != model.StatusOK && r.DiskStatus != model.StatusSkip {
+		return true, "落盘 " + r.DiskStatus
 	}
 	if r.Online == "false" {
 		return true, "摄像头离线"

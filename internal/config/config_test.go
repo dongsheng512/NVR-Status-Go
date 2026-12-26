@@ -811,4 +811,162 @@ func TestUpdateAndImportRejectControlChars(t *testing.T) {
 	if _, err := store.ImportProfile(impPath, "bad"); err == nil {
 		t.Fatal("ImportProfile should reject device IP with newline")
 	}
+
+	nullPW := sampleProfile("10.0.0.2", "pw\x00bad")
+	if err := store.UpdateProfile("默认", nullPW); err == nil {
+		t.Fatal("UpdateProfile should reject device password with NUL")
+	}
+
+	impNull := filepath.Join(dir, "nullpw.json")
+	if err := os.WriteFile(impNull, []byte("{\"name\":\"badpw\",\"devices\":[{\"name\":\"ok\",\"ip\":\"10.0.0.2\",\"port\":80,\"username\":\"admin\",\"password\":\"a\\u0000b\"}]}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ImportProfile(impNull, "badpw"); err == nil {
+		t.Fatal("ImportProfile should reject device password with NUL")
+	}
+}
+
+func TestUpdateProfileSkipsUnchangedKeychainWrites(t *testing.T) {
+	kr := newFakeKeyring(true)
+	kr.install(t)
+	setCalls := 0
+	origSet := credSet
+	credSet = func(profile string, d model.Device, password string) bool {
+		setCalls++
+		return origSet(profile, d, password)
+	}
+	t.Cleanup(func() { credSet = origSet })
+
+	store := New(filepath.Join(t.TempDir(), "profiles.json"))
+	if err := store.UpdateProfile("默认", sampleProfile("1.2.3.4", "s3cret")); err != nil {
+		t.Fatal(err)
+	}
+	if setCalls != 1 {
+		t.Fatalf("initial credSet calls = %d, want 1", setCalls)
+	}
+
+	// Saving again with the same resolved password must not invoke credSet.
+	if err := store.UpdateProfile("默认", sampleProfile("1.2.3.4", "s3cret")); err != nil {
+		t.Fatal(err)
+	}
+	if setCalls != 1 {
+		t.Fatalf("unchanged password triggered redundant credSet calls: %d, want 1", setCalls)
+	}
+
+	// Fresh store loading from disk: ResolveDevices warms cache so subsequent
+	// UpdateProfile with unchanged password also skips credSet.
+	reloaded := New(store.Path)
+	devs, err := reloaded.ResolveDevices("默认")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if devs[0].Password != "s3cret" {
+		t.Fatalf("resolved password = %q, want s3cret", devs[0].Password)
+	}
+	prof, err := reloaded.GetProfile("默认")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof.Devices = devs
+	setCalls = 0
+	if err := reloaded.UpdateProfile("默认", prof); err != nil {
+		t.Fatal(err)
+	}
+	if setCalls != 0 {
+		t.Fatalf("resolved unchanged password triggered credSet calls: %d, want 0", setCalls)
+	}
+
+	// Changing the password must write through to the keyring.
+	prof.Devices[0].Password = "newpw"
+	if err := reloaded.UpdateProfile("默认", prof); err != nil {
+		t.Fatal(err)
+	}
+	if setCalls != 1 || kr.store["默认::1.2.3.4"] != "newpw" {
+		t.Fatalf("changed password not persisted: setCalls=%d store=%#v", setCalls, kr.store)
+	}
+}
+
+func TestStoreSaveFailurePreservesKeyringAndMemory(t *testing.T) {
+	kr := newFakeKeyring(true)
+	kr.install(t)
+
+	// Point store.Path at a directory after initial load? Better: make parent a
+	// regular file or replace target path with a non-empty directory so Rename fails.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profiles.json")
+	store := New(path)
+	if err := store.UpdateProfile("默认", sampleProfile("1.1.1.1", "keep-me")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateProfile("备用", ""); err != nil {
+		t.Fatal(err)
+	}
+	if !store.SetActive("默认") {
+		t.Fatal("SetActive(默认) failed")
+	}
+
+	// Force saveDataLocked failure by pointing store.Path to a non-empty dir.
+	badTarget := filepath.Join(dir, "bad.json")
+	if err := os.Mkdir(badTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badTarget, "blocker"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	store.Path = badTarget
+	store.mu.Unlock()
+
+	// UpdateProfile removing 1.1.1.1 and adding 2.2.2.2 must not purge 1.1.1.1
+	// or leave 2.2.2.2 in the keyring / memory.
+	if err := store.UpdateProfile("默认", sampleProfile("2.2.2.2", "temp-pw")); err == nil {
+		t.Fatal("UpdateProfile should fail when target is a non-empty directory")
+	}
+	if kr.store["默认::1.1.1.1"] != "keep-me" {
+		t.Fatalf("stale credential purged despite save failure: %#v", kr.store)
+	}
+	if _, leaked := kr.store["默认::2.2.2.2"]; leaked {
+		t.Fatalf("new credential not rolled back on save failure: %#v", kr.store)
+	}
+	if p, _ := store.GetProfile("默认"); p.Devices[0].IP != "1.1.1.1" {
+		t.Fatalf("in-memory profile mutated despite save failure: %#v", p.Devices)
+	}
+
+	// DeleteProfile must not purge keyring or drop profile on save failure.
+	if store.DeleteProfile("默认") {
+		t.Fatal("DeleteProfile should return false on save failure")
+	}
+	if kr.store["默认::1.1.1.1"] != "keep-me" {
+		t.Fatalf("DeleteProfile purged keyring despite save failure: %#v", kr.store)
+	}
+	if _, err := store.GetProfile("默认"); err != nil || store.ActiveName() != "默认" {
+		t.Fatalf("DeleteProfile mutated in-memory state: active=%q err=%v", store.ActiveName(), err)
+	}
+
+	// RenameProfile must not rekey keyring or rename in memory on save failure.
+	if store.RenameProfile("默认", "重命名") {
+		t.Fatal("RenameProfile should return false on save failure")
+	}
+	if kr.store["默认::1.1.1.1"] != "keep-me" {
+		t.Fatalf("RenameProfile rekeyed keyring despite save failure: %#v", kr.store)
+	}
+	if _, exists := store.Data.Profiles["默认"]; !exists {
+		t.Fatalf("RenameProfile removed old profile in memory despite save failure")
+	}
+
+	// SetActive must not mutate active profile on save failure.
+	if store.SetActive("备用") {
+		t.Fatal("SetActive should return false on save failure")
+	}
+	if store.ActiveName() != "默认" {
+		t.Fatalf("SetActive mutated active profile despite save failure: %q", store.ActiveName())
+	}
+
+	// UpdateProfile changing existing device password must roll back to old password.
+	if err := store.UpdateProfile("默认", sampleProfile("1.1.1.1", "new-fail-pw")); err == nil {
+		t.Fatal("UpdateProfile should fail when target is a non-empty directory")
+	}
+	if kr.store["默认::1.1.1.1"] != "keep-me" {
+		t.Fatalf("modified credential not rolled back on save failure: %#v", kr.store)
+	}
 }

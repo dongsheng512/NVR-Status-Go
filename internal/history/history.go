@@ -6,10 +6,12 @@ package history
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -72,7 +74,8 @@ func SaveReport(r model.Report) (string, error) {
 	saveMu.Lock()
 	defer saveMu.Unlock()
 
-	stamp := time.Now().Format("20060102_150405")
+	now := time.Now()
+	stamp := now.Format("20060102_150405")
 	base := fmt.Sprintf("%s_%s", stamp, device)
 	path := filepath.Join(dir, base+".json")
 	for n := 1; ; n++ {
@@ -84,7 +87,7 @@ func SaveReport(r model.Report) (string, error) {
 
 	payload := archivedReport{
 		Report:  r,
-		SavedAt: time.Now().Format("2006-01-02 15:04:05"),
+		SavedAt: now.Format("2006-01-02 15:04:05"),
 		File:    filepath.Base(path),
 	}
 	data, err := json.MarshalIndent(payload, "", "  ")
@@ -129,15 +132,6 @@ func ListReports() ([]ReportMeta, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取历史报告目录失败: %w", err)
 	}
-	type payload struct {
-		SavedAt    string `json:"saved_at"`
-		DeviceName string `json:"device_name"`
-		IP         string `json:"ip"`
-		Health     struct {
-			Status string `json:"健康状态"`
-		} `json:"health"`
-		Records []json.RawMessage `json:"records"`
-	}
 	metas := make([]ReportMeta, 0, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
@@ -148,35 +142,178 @@ func ListReports() ([]ReportMeta, error) {
 		if err != nil {
 			continue
 		}
-		raw, err := os.ReadFile(path)
+		meta, err := parseReportMetaFile(path)
 		if err != nil {
 			continue
 		}
-		var data payload
-		if err := json.Unmarshal(raw, &data); err != nil {
-			continue
+		meta.Path = path
+		meta.Name = entry.Name()
+		meta.ModTime = info.ModTime()
+		if meta.Health == "" {
+			meta.Health = "未知"
 		}
-		health := data.Health.Status
-		if health == "" {
-			health = "未知"
-		}
-		metas = append(metas, ReportMeta{
-			Path:       path,
-			Name:       entry.Name(),
-			ModTime:    info.ModTime(),
-			DeviceName: data.DeviceName,
-			IP:         data.IP,
-			Health:     health,
-			Channels:   len(data.Records),
-		})
+		metas = append(metas, meta)
 	}
 	sort.Slice(metas, func(i, j int) bool {
 		if metas[i].ModTime.Equal(metas[j].ModTime) {
-			return metas[i].Name > metas[j].Name
+			return compareReportNamesDesc(metas[i].Name, metas[j].Name)
 		}
 		return metas[i].ModTime.After(metas[j].ModTime)
 	})
 	return metas, nil
+}
+
+// parseReportMetaFile streams just the metadata fields out of an archived JSON
+// report without allocating the records/cameras/drives arrays.
+func parseReportMetaFile(path string) (ReportMeta, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return ReportMeta{}, err
+	}
+	defer f.Close()
+
+	dec := json.NewDecoder(f)
+	tok, err := dec.Token()
+	if err != nil {
+		return ReportMeta{}, err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return ReportMeta{}, fmt.Errorf("expected object start")
+	}
+
+	var meta ReportMeta
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return ReportMeta{}, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return ReportMeta{}, fmt.Errorf("expected string key")
+		}
+		switch key {
+		case "device_name":
+			if err := dec.Decode(&meta.DeviceName); err != nil {
+				return ReportMeta{}, err
+			}
+		case "ip":
+			if err := dec.Decode(&meta.IP); err != nil {
+				return ReportMeta{}, err
+			}
+		case "health":
+			var h struct {
+				Status string `json:"健康状态"`
+			}
+			if err := dec.Decode(&h); err != nil {
+				return ReportMeta{}, err
+			}
+			meta.Health = h.Status
+		case "records":
+			n, err := countJSONArray(dec)
+			if err != nil {
+				return ReportMeta{}, err
+			}
+			meta.Channels = n
+		default:
+			if err := skipJSONValue(dec); err != nil {
+				return ReportMeta{}, err
+			}
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return ReportMeta{}, err
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return ReportMeta{}, fmt.Errorf("expected object end")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return ReportMeta{}, fmt.Errorf("unexpected trailing token")
+	}
+	return meta, nil
+}
+
+func countJSONArray(dec *json.Decoder) (int, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return 0, err
+	}
+	if tok == nil {
+		return 0, nil
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return 0, fmt.Errorf("expected array start")
+	}
+	count := 0
+	for dec.More() {
+		if err := skipJSONValue(dec); err != nil {
+			return 0, err
+		}
+		count++
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return 0, err
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != ']' {
+		return 0, fmt.Errorf("expected array end")
+	}
+	return count, nil
+}
+
+func skipJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	depth := 1
+	for depth > 0 {
+		t, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := t.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	_ = delim
+	return nil
+}
+
+// compareReportNamesDesc orders same-second report filenames newest-first,
+// treating an optional trailing _<number> collision suffix numerically so
+// `_10.json` sorts ahead of `_2.json` and `_1.json` ahead of the unsuffixed file.
+func compareReportNamesDesc(a, b string) bool {
+	pa, na := splitReportSuffix(a)
+	pb, nb := splitReportSuffix(b)
+	if pa == pb && na != nb {
+		return na > nb
+	}
+	return a > b
+}
+
+func splitReportSuffix(name string) (base string, suffix int) {
+	ext := filepath.Ext(name)
+	stem := name
+	if strings.EqualFold(ext, ".json") {
+		stem = name[:len(name)-len(ext)]
+	}
+	idx := strings.LastIndexByte(stem, '_')
+	if idx > 0 && idx+1 < len(stem) {
+		if n, err := strconv.Atoi(stem[idx+1:]); err == nil && n >= 0 {
+			return stem[:idx], n
+		}
+	}
+	return stem, 0
 }
 
 // LoadReport reads one archived report. Missing or corrupt files return an

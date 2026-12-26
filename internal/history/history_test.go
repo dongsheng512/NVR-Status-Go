@@ -256,3 +256,73 @@ func TestLatestForDeviceExceptSkipsGivenReport(t *testing.T) {
 		}
 	}
 }
+
+func TestSameSecondTieBreakSortsNumericSuffix(t *testing.T) {
+	dir := setupHistory(t)
+	sameTime := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	names := []string{
+		"20261226_120000_NVR.json",
+		"20261226_120000_NVR_2.json",
+		"20261226_120000_NVR_10.json",
+	}
+	healths := []string{"良好", "警告", "严重"}
+	for i, name := range names {
+		p := filepath.Join(dir, name)
+		raw := `{"device_name":"NVR","ip":"10.0.0.9","health":{"健康状态":"` + healths[i] + `"},"records":[{"通道":"1"}]}`
+		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, sameTime, sameTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	metas, err := ListReports()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(metas) != 3 {
+		t.Fatalf("len(metas) = %d, want 3", len(metas))
+	}
+	want := []string{"20261226_120000_NVR_10.json", "20261226_120000_NVR_2.json", "20261226_120000_NVR.json"}
+	for i, w := range want {
+		if metas[i].Name != w {
+			t.Fatalf("metas[%d].Name = %q, want %q", i, metas[i].Name, w)
+		}
+	}
+
+	latest, err := LatestForDevice("10.0.0.9")
+	if err != nil || latest == nil {
+		t.Fatalf("LatestForDevice: %v %v", latest, err)
+	}
+	if latest.Health.Status != "严重" {
+		t.Fatalf("LatestForDevice picked %q (_2 or base?), want 严重 (_10)", latest.Health.Status)
+	}
+}
+
+func TestListReportsRejectsMalformedRecordsAndHandlesNull(t *testing.T) {
+	dir := setupHistory(t)
+	sameTime := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	cases := map[string]string{
+		"bad_records.json": `{"device_name":"bad","ip":"10.0.0.1","records":[{broken}]}`,
+		"bad_extra.json":   `{"device_name":"bad2","ip":"10.0.0.1","cameras":[1,2`,
+		"trailing.json":    `{"device_name":"bad3","ip":"10.0.0.1"} garbage`,
+		"null_rec.json":    `{"device_name":"oknull","ip":"10.0.0.2","health":null,"records":null}`,
+	}
+	for name, body := range cases {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, sameTime, sameTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	metas, err := ListReports()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(metas) != 1 || metas[0].DeviceName != "oknull" || metas[0].Health != "未知" || metas[0].Channels != 0 {
+		t.Fatalf("unexpected metas: %#v", metas)
+	}
+}

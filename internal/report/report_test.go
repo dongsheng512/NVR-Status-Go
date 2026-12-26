@@ -135,3 +135,49 @@ func TestIsProblemExcludesSkipped(t *testing.T) {
 		t.Fatal("skipped channel (--no-search) should not be flagged as a problem")
 	}
 }
+
+func TestDriveStatusAndFirstWarningBullet(t *testing.T) {
+	if got := driveStatus("normal"); got != "正常" {
+		t.Fatalf("driveStatus(normal) = %q, want 正常", got)
+	}
+	for _, s := range []string{"", "unknown", "未知"} {
+		if got := driveStatus(s); got != "未知" {
+			t.Fatalf("driveStatus(%q) = %q, want 未知", s, got)
+		}
+	}
+
+	r := sampleReport()
+	r.Drives[0].Status = "normal"
+	r.Drives[0].UsedTB = "5.0"
+	r.Drives[0].FreeTB = "5.0"
+	r.Drives[0].Usage = "50.0%"
+	r.Health.Warnings = []string{"第一条预警", "第二条预警"}
+	var buf bytes.Buffer
+	RenderSite(&buf, []model.Report{r})
+	if !strings.Contains(buf.String(), "主要风险   • ") {
+		t.Fatalf("first warning missing bullet:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	RenderDevice(&buf, &r, false)
+	if !hasCheckRow(buf.String(), "硬盘", "正常") {
+		t.Fatalf("normal drive status should yield 正常:\n%s", buf.String())
+	}
+
+	r.Drives[0].Status = "unknown"
+	buf.Reset()
+	RenderDevice(&buf, &r, false)
+	if !hasCheckRow(buf.String(), "硬盘", "未知") {
+		t.Fatalf("unknown drive status should yield 未知:\n%s", buf.String())
+	}
+}
+
+func hasCheckRow(out, label, verdict string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == label && fields[1] == verdict {
+			return true
+		}
+	}
+	return false
+}

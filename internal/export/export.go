@@ -3,9 +3,12 @@
 package export
 
 import (
+	"bytes"
 	"encoding/csv"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -20,18 +23,10 @@ var formulaPrefixes = []string{"=", "+", "-", "@", "\t", "\r"}
 // the same columns as Python's _row_values; deep reports add the two probe
 // columns.
 func ExportCSV(path string, r model.Report) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return fmt.Errorf("创建 CSV 文件失败: %w", err)
-	}
-	defer f.Close()
-
-	if _, err := f.WriteString("\xEF\xBB\xBF"); err != nil {
-		return fmt.Errorf("写入 CSV BOM 失败: %w", err)
-	}
-	w := csv.NewWriter(f)
+	var buf bytes.Buffer
+	buf.WriteString("\xEF\xBB\xBF")
+	w := csv.NewWriter(&buf)
 	w.UseCRLF = true
-	defer w.Flush()
 
 	write := func(cells ...any) error {
 		row := make([]string, len(cells))
@@ -149,8 +144,8 @@ func ExportCSV(path string, r model.Report) error {
 	if err := w.Error(); err != nil {
 		return fmt.Errorf("写入 CSV 失败: %w", err)
 	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("关闭 CSV 文件失败: %w", err)
+	if err := writeFileAtomic(path, buf.Bytes(), 0o600); err != nil {
+		return fmt.Errorf("保存 CSV 文件失败: %w", err)
 	}
 	return nil
 }
@@ -176,8 +171,41 @@ func ExportTXT(path string, r model.Report, summary string) error {
 		lines = append(lines, strings.Join(vals, "\t"))
 	}
 	content := strings.Join(lines, "\n") + "\n"
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := writeFileAtomic(path, []byte(content), 0o600); err != nil {
 		return fmt.Errorf("写入 TXT 失败: %w", err)
+	}
+	return nil
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("创建目录失败: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".nvr-export-*.tmp")
+	if err != nil {
+		return fmt.Errorf("创建临时文件失败: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("写入文件失败: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("同步文件失败: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("关闭文件失败: %w", err)
+	}
+	if runtime.GOOS != "windows" && mode != 0 {
+		if err := os.Chmod(tmpName, mode); err != nil {
+			return fmt.Errorf("设置文件权限失败: %w", err)
+		}
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("替换文件失败: %w", err)
 	}
 	return nil
 }

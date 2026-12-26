@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -99,7 +100,7 @@ func RenderSite(w io.Writer, reports []model.Report) {
 		if len(preview) > 4 {
 			preview = preview[:4]
 		}
-		fmt.Fprintf(w, "  主要风险   %s\n", strings.Join(preview, "\n             • "))
+		fmt.Fprintf(w, "  主要风险   • %s\n", strings.Join(preview, "\n             • "))
 		if len(warnings) > len(preview) {
 			fmt.Fprintf(w, "             • …另有 %d 条\n", len(warnings)-len(preview))
 		}
@@ -229,7 +230,13 @@ func RenderDevice(w io.Writer, r *model.Report, verbose bool) {
 			diskVerdict = model.StatusWarn
 		}
 		for _, d := range r.Drives {
-			if d.Status != "ok" && d.Status != "sleep" && d.Status != "idle" {
+			switch strings.ToLower(strings.TrimSpace(d.Status)) {
+			case "ok", "normal", "sleep", "idle":
+			case "", "unknown", "未知":
+				if diskVerdict == model.StatusOK {
+					diskVerdict = model.StatusUnknown
+				}
+			default:
 				diskVerdict = model.StatusBad
 			}
 		}
@@ -576,11 +583,13 @@ func alarmText(n int) string {
 }
 
 func driveStatus(s string) string {
-	switch s {
-	case "ok":
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "ok", "normal":
 		return "正常"
 	case "sleep", "idle":
 		return "休眠"
+	case "", "unknown", "未知":
+		return "未知"
 	default:
 		return "异常"
 	}
@@ -591,10 +600,6 @@ func sortedKeys(m map[string]string) []string {
 	for k := range m {
 		keys = append(keys, k)
 	}
-	for i := 1; i < len(keys); i++ {
-		for j := i; j > 0 && keys[j] < keys[j-1]; j-- {
-			keys[j], keys[j-1] = keys[j-1], keys[j]
-		}
-	}
+	sort.Strings(keys)
 	return keys
 }

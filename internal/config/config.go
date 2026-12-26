@@ -25,9 +25,11 @@ const appName = "NVRStatus"
 // Store owns one profiles.json file plus its in-memory representation.
 // All exported methods are safe for concurrent use.
 type Store struct {
+	writeMu     sync.Mutex // serializes mutating operations so mu is never held across keychain I/O
 	mu          sync.RWMutex
 	Path        string
 	Data        model.Store
+	credCache   map[string]string
 	lastLoadErr error
 }
 
@@ -153,13 +155,17 @@ func (s *Store) Save() error {
 }
 
 func (s *Store) saveLocked() error {
+	return s.saveDataLocked(s.Data)
+}
+
+func (s *Store) saveDataLocked(storeData model.Store) error {
 	if s.Path == "" {
 		s.Path = DefaultPath()
 	}
-	if s.Data.Profiles == nil {
-		s.Data.Profiles = map[string]*model.Profile{}
+	if storeData.Profiles == nil {
+		storeData.Profiles = map[string]*model.Profile{}
 	}
-	data, err := json.MarshalIndent(s.Data, "", "  ")
+	data, err := json.MarshalIndent(storeData, "", "  ")
 	if err != nil {
 		return fmt.Errorf("序列化配置失败: %w", err)
 	}
@@ -230,13 +236,20 @@ func (s *Store) activeNameLocked() string {
 
 // SetActive switches the active profile and persists the change.
 func (s *Store) SetActive(name string) bool {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.Data.Profiles[name]; !ok {
 		return false
 	}
+	next := s.Data
+	next.ActiveProfile = name
+	if s.saveDataLocked(next) != nil {
+		return false
+	}
 	s.Data.ActiveProfile = name
-	return s.saveLocked() == nil
+	return true
 }
 
 // GetProfile returns a deep copy of a profile. Missing profiles yield a
@@ -264,16 +277,12 @@ func (s *Store) getProfileLocked(name string) (*model.Profile, error) {
 // passwords from the OS credential store when it is available.
 func (s *Store) ResolveDevices(name string) ([]model.Device, error) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.resolveDevicesLocked(name)
-}
-
-func (s *Store) resolveDevicesLocked(name string) ([]model.Device, error) {
 	profileName := name
 	if profileName == "" {
 		profileName = s.activeNameLocked()
 	}
 	prof, err := s.getProfileLocked(profileName)
+	s.mu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
@@ -282,10 +291,31 @@ func (s *Store) resolveDevicesLocked(name string) ([]model.Device, error) {
 	if !credAvailable() {
 		return devices, nil
 	}
+	updates := map[string]string{}
+	deletes := []string{}
 	for i := range devices {
 		if devices[i].Password == "" {
-			devices[i].Password = credGet(profileName, devices[i])
+			pw := credGet(profileName, devices[i])
+			devices[i].Password = pw
+			if k := cacheKey(profileName, devices[i]); k != "" {
+				if pw != "" {
+					updates[k] = pw
+				} else {
+					deletes = append(deletes, k)
+				}
+			}
 		}
+	}
+	if len(updates) > 0 || len(deletes) > 0 {
+		s.mu.Lock()
+		s.ensureCredCacheLocked()
+		for k, v := range updates {
+			s.credCache[k] = v
+		}
+		for _, k := range deletes {
+			delete(s.credCache, k)
+		}
+		s.mu.Unlock()
 	}
 	return devices, nil
 }
@@ -295,13 +325,119 @@ func validateDevices(devices []model.Device) error {
 		if strings.ContainsAny(d.IP, "\r\n\x00") || strings.ContainsAny(d.Name, "\r\n\x00") || strings.ContainsAny(d.Username, "\r\n\x00") {
 			return fmt.Errorf("第 %d 台设备的名称/地址/用户名包含非法控制字符", i+1)
 		}
+		if strings.ContainsRune(d.Password, '\x00') {
+			return fmt.Errorf("第 %d 台设备的密码包含非法 NUL 字符", i+1)
+		}
 	}
 	return nil
 }
 
-// UpdateProfile replaces a profile, moving plaintext passwords into the OS
-// credential store when possible. Removed devices have their credentials
-// purged.
+type credChange struct {
+	device  model.Device
+	key     string
+	hadPrev bool
+	prev    string
+	next    string
+}
+
+func cacheKey(profileName string, d model.Device) string {
+	k := deviceCredKey(d)
+	if k == "" {
+		return ""
+	}
+	return profileName + "::" + k
+}
+
+func (s *Store) ensureCredCacheLocked() {
+	if s.credCache == nil {
+		s.credCache = map[string]string{}
+	}
+}
+
+func cloneStore(in model.Store) model.Store {
+	out := in
+	out.Profiles = make(map[string]*model.Profile, len(in.Profiles))
+	for k, v := range in.Profiles {
+		if v == nil {
+			out.Profiles[k] = nil
+			continue
+		}
+		cp := cloneProfile(v)
+		out.Profiles[k] = &cp
+	}
+	return out
+}
+
+func rollbackCredChanges(profileName string, changes []credChange) {
+	for i := len(changes) - 1; i >= 0; i-- {
+		ch := changes[i]
+		if ch.hadPrev {
+			credSet(profileName, ch.device, ch.prev)
+		} else {
+			credDelete(profileName, ch.device)
+		}
+	}
+}
+
+func (s *Store) migratePasswordsForUpdate(profileName string, oldDevices, devices []model.Device, cacheSnapshot map[string]string) ([]model.Device, []credChange, map[string]string) {
+	if !credAvailable() {
+		return devices, nil, nil
+	}
+	oldByKey := make(map[string]model.Device, len(oldDevices))
+	for _, d := range oldDevices {
+		if k := deviceCredKey(d); k != "" {
+			oldByKey[k] = d
+		}
+	}
+	var changes []credChange
+	cacheUpdates := map[string]string{}
+	for i := range devices {
+		pw := devices[i].Password
+		if pw == "" {
+			continue
+		}
+		ck := cacheKey(profileName, devices[i])
+		if ck != "" {
+			if cached, ok := cacheSnapshot[ck]; ok && cached == pw {
+				// Password already stored in the OS keyring; skip redundant subprocess call.
+				devices[i].Password = ""
+				continue
+			}
+		}
+		var hadPrev bool
+		var prev string
+		if dk := deviceCredKey(devices[i]); dk != "" {
+			if oldDev, existed := oldByKey[dk]; existed {
+				if cached, ok := cacheSnapshot[ck]; ok {
+					hadPrev, prev = true, cached
+				} else if oldDev.Password == "" {
+					if existing := credGet(profileName, oldDev); existing != "" {
+						hadPrev, prev = true, existing
+					}
+				}
+			}
+		}
+		// Only clear the plaintext after the keychain write succeeded.
+		if credSet(profileName, devices[i], pw) {
+			devices[i].Password = ""
+			if ck != "" {
+				cacheUpdates[ck] = pw
+			}
+			changes = append(changes, credChange{
+				device:  devices[i],
+				key:     ck,
+				hadPrev: hadPrev,
+				prev:    prev,
+				next:    pw,
+			})
+		}
+	}
+	return devices, changes, cacheUpdates
+}
+
+// UpdateProfile replaces a profile, moving changed plaintext passwords into
+// the OS credential store when possible. Removed devices have their credentials
+// purged only after the updated profile is safely persisted on disk.
 func (s *Store) UpdateProfile(name string, p *model.Profile) error {
 	if p == nil {
 		return errors.New("profile 不能为空")
@@ -309,31 +445,66 @@ func (s *Store) UpdateProfile(name string, p *model.Profile) error {
 	if err := validateDevices(p.Devices); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.mu.RLock()
 	if name == "" {
 		name = s.activeNameLocked()
 	}
-	next := cloneProfile(p)
-	next.Name = name
-
 	var oldDevices []model.Device
 	if old, ok := s.Data.Profiles[name]; ok && old != nil {
-		oldDevices = old.Devices
+		oldDevices = append([]model.Device(nil), old.Devices...)
 	}
-	purgeStaleDevices(name, oldDevices, next.Devices)
+	cacheSnapshot := make(map[string]string, len(s.credCache))
+	for k, v := range s.credCache {
+		cacheSnapshot[k] = v
+	}
+	s.mu.RUnlock()
 
-	next.Devices = migratePasswords(name, next.Devices)
-	s.Data.Profiles[name] = &next
-	return s.saveLocked()
+	next := cloneProfile(p)
+	next.Name = name
+	var changes []credChange
+	var cacheUpdates map[string]string
+	next.Devices, changes, cacheUpdates = s.migratePasswordsForUpdate(name, oldDevices, next.Devices, cacheSnapshot)
+
+	s.mu.Lock()
+	nextStore := cloneStore(s.Data)
+	nextStore.Profiles[name] = &next
+	if err := s.saveDataLocked(nextStore); err != nil {
+		s.mu.Unlock()
+		rollbackCredChanges(name, changes)
+		return err
+	}
+	s.Data = nextStore
+	s.ensureCredCacheLocked()
+	for k, v := range cacheUpdates {
+		s.credCache[k] = v
+	}
+	removed := staleDevices(oldDevices, next.Devices)
+	for _, d := range removed {
+		if ck := cacheKey(name, d); ck != "" {
+			delete(s.credCache, ck)
+		}
+	}
+	s.mu.Unlock()
+
+	if credAvailable() {
+		for _, d := range removed {
+			credDelete(name, d)
+		}
+	}
+	return nil
 }
 
 // CreateProfile creates a profile, optionally cloning an existing one, and
 // makes it active. The returned name may carry a numeric suffix when the
 // requested name already exists.
 func (s *Store) CreateProfile(name, cloneFrom string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.mu.RLock()
 	base := safeProfileName(name)
 	name = base
 	for i := 1; ; i++ {
@@ -342,90 +513,164 @@ func (s *Store) CreateProfile(name, cloneFrom string) (string, error) {
 		}
 		name = fmt.Sprintf("%s_%d", base, i)
 	}
-
-	var prof *model.Profile
+	var srcCopy *model.Profile
 	if cloneFrom != "" {
 		if src, ok := s.Data.Profiles[cloneFrom]; ok && src != nil {
 			cp := cloneProfile(src)
-			cp.Name = name
-			if credAvailable() {
-				for i := range cp.Devices {
-					pw := cp.Devices[i].Password
-					if pw == "" {
-						pw = credGet(cloneFrom, cp.Devices[i])
-					}
-					if pw != "" && credSet(name, cp.Devices[i], pw) {
-						cp.Devices[i].Password = ""
-					}
-				}
-			}
-			prof = &cp
+			srcCopy = &cp
 		}
 	}
-	if prof == nil {
+	s.mu.RUnlock()
+
+	var prof *model.Profile
+	var changes []credChange
+	cacheUpdates := map[string]string{}
+	if srcCopy != nil {
+		srcCopy.Name = name
+		if credAvailable() {
+			for i := range srcCopy.Devices {
+				pw := srcCopy.Devices[i].Password
+				if pw == "" {
+					pw = credGet(cloneFrom, srcCopy.Devices[i])
+				}
+				if pw != "" && credSet(name, srcCopy.Devices[i], pw) {
+					srcCopy.Devices[i].Password = ""
+					ck := cacheKey(name, srcCopy.Devices[i])
+					if ck != "" {
+						cacheUpdates[ck] = pw
+					}
+					changes = append(changes, credChange{device: srcCopy.Devices[i], key: ck, next: pw})
+				}
+			}
+		}
+		prof = srcCopy
+	} else {
 		prof = defaultProfile(name)
+		prof.Name = name
+		prof.Devices, changes, cacheUpdates = s.migratePasswordsForUpdate(name, nil, prof.Devices, nil)
 	}
-	prof.Name = name
-	prof.Devices = migratePasswords(name, prof.Devices)
-	s.Data.Profiles[name] = prof
-	s.Data.ActiveProfile = name
-	if err := s.saveLocked(); err != nil {
+
+	s.mu.Lock()
+	nextStore := cloneStore(s.Data)
+	nextStore.Profiles[name] = prof
+	nextStore.ActiveProfile = name
+	if err := s.saveDataLocked(nextStore); err != nil {
+		s.mu.Unlock()
+		rollbackCredChanges(name, changes)
 		return name, err
 	}
+	s.Data = nextStore
+	s.ensureCredCacheLocked()
+	for k, v := range cacheUpdates {
+		s.credCache[k] = v
+	}
+	s.mu.Unlock()
 	return name, nil
 }
 
-// RenameProfile renames old to new, rekeying stored credentials. It returns
-// false when old does not exist or new is already taken.
+// RenameProfile renames old to new, rekeying stored credentials after the
+// renamed store is persisted on disk. It returns false when old does not
+// exist, new is already taken, or saving fails.
 func (s *Store) RenameProfile(old, newName string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	newName = safeProfileName(newName)
 	if old == newName {
 		return true
 	}
+
+	s.mu.Lock()
 	prof, ok := s.Data.Profiles[old]
 	if !ok || prof == nil {
+		s.mu.Unlock()
 		return false
 	}
 	if _, exists := s.Data.Profiles[newName]; exists {
+		s.mu.Unlock()
 		return false
 	}
-	delete(s.Data.Profiles, old)
-	prof.Name = newName
-	s.Data.Profiles[newName] = prof
-	if s.Data.ActiveProfile == old {
-		s.Data.ActiveProfile = newName
+	devices := append([]model.Device(nil), prof.Devices...)
+	nextStore := cloneStore(s.Data)
+	renamed := nextStore.Profiles[old]
+	delete(nextStore.Profiles, old)
+	renamed.Name = newName
+	nextStore.Profiles[newName] = renamed
+	if nextStore.ActiveProfile == old {
+		nextStore.ActiveProfile = newName
 	}
+	if s.saveDataLocked(nextStore) != nil {
+		s.mu.Unlock()
+		return false
+	}
+	s.Data = nextStore
+	if s.credCache != nil {
+		for _, d := range devices {
+			oldCK := cacheKey(old, d)
+			newCK := cacheKey(newName, d)
+			if oldCK != "" && newCK != "" {
+				if v, ok := s.credCache[oldCK]; ok {
+					s.credCache[newCK] = v
+					delete(s.credCache, oldCK)
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+
 	if credAvailable() {
-		for _, d := range prof.Devices {
+		for _, d := range devices {
 			credRekey(old, newName, d)
 		}
 	}
-	return s.saveLocked() == nil
+	return true
 }
 
-// DeleteProfile removes a profile and purges its credentials. At least one
-// profile is always retained.
+// DeleteProfile removes a profile and purges its credentials after persisting
+// the updated store. At least one profile is always retained.
 func (s *Store) DeleteProfile(name string) bool {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	prof, ok := s.Data.Profiles[name]
 	if !ok || prof == nil {
+		s.mu.Unlock()
 		return false
 	}
 	if len(s.Data.Profiles) <= 1 {
+		s.mu.Unlock()
 		return false
 	}
-	delete(s.Data.Profiles, name)
-	purgeKeyring(name, prof.Devices)
-	if s.Data.ActiveProfile == name {
-		for _, candidate := range s.listProfilesLocked() {
-			s.Data.ActiveProfile = candidate
-			break
+	devices := append([]model.Device(nil), prof.Devices...)
+	nextStore := cloneStore(s.Data)
+	delete(nextStore.Profiles, name)
+	if nextStore.ActiveProfile == name {
+		names := make([]string, 0, len(nextStore.Profiles))
+		for candidate := range nextStore.Profiles {
+			names = append(names, candidate)
+		}
+		sort.Strings(names)
+		if len(names) > 0 {
+			nextStore.ActiveProfile = names[0]
 		}
 	}
-	return s.saveLocked() == nil
+	if s.saveDataLocked(nextStore) != nil {
+		s.mu.Unlock()
+		return false
+	}
+	s.Data = nextStore
+	if s.credCache != nil {
+		for _, d := range devices {
+			if ck := cacheKey(name, d); ck != "" {
+				delete(s.credCache, ck)
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	purgeKeyring(name, devices)
+	return true
 }
 
 // ExportProfile writes a single profile to path. Passwords are resolved from
@@ -433,15 +678,23 @@ func (s *Store) DeleteProfile(name string) bool {
 // is written atomically with mode 0600 on Unix.
 func (s *Store) ExportProfile(name, path string) error {
 	s.mu.RLock()
-	prof, err := s.getProfileLocked(name)
-	if err != nil {
-		s.mu.RUnlock()
-		return err
+	profileName := name
+	if profileName == "" {
+		profileName = s.activeNameLocked()
 	}
-	devices, err := s.resolveDevicesLocked(name)
+	prof, err := s.getProfileLocked(profileName)
 	s.mu.RUnlock()
 	if err != nil {
 		return err
+	}
+	devices := make([]model.Device, len(prof.Devices))
+	copy(devices, prof.Devices)
+	if credAvailable() {
+		for i := range devices {
+			if devices[i].Password == "" {
+				devices[i].Password = credGet(profileName, devices[i])
+			}
+		}
 	}
 	prof.Devices = devices
 	data, err := json.MarshalIndent(prof, "", "  ")
@@ -505,8 +758,10 @@ func (s *Store) ImportProfile(path, name string) (string, error) {
 			return "", fmt.Errorf("导入扫描选项无效: %w", err)
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.mu.RLock()
 	if !explicitName {
 		base := profileName
 		for i := 1; ; i++ {
@@ -515,15 +770,53 @@ func (s *Store) ImportProfile(path, name string) (string, error) {
 			}
 			profileName = fmt.Sprintf("%s_%d", base, i)
 		}
-	} else if old, exists := s.Data.Profiles[profileName]; exists && old != nil {
-		purgeStaleDevices(profileName, old.Devices, prof.Devices)
 	}
+	var oldDevices []model.Device
+	if explicitName {
+		if old, exists := s.Data.Profiles[profileName]; exists && old != nil {
+			oldDevices = append([]model.Device(nil), old.Devices...)
+		}
+	}
+	cacheSnapshot := make(map[string]string, len(s.credCache))
+	for k, v := range s.credCache {
+		cacheSnapshot[k] = v
+	}
+	s.mu.RUnlock()
+
 	prof.Name = profileName
-	prof.Devices = migratePasswords(profileName, prof.Devices)
-	s.Data.Profiles[profileName] = prof
-	s.Data.ActiveProfile = profileName
-	if err := s.saveLocked(); err != nil {
+	var changes []credChange
+	var cacheUpdates map[string]string
+	prof.Devices, changes, cacheUpdates = s.migratePasswordsForUpdate(profileName, oldDevices, prof.Devices, cacheSnapshot)
+
+	s.mu.Lock()
+	nextStore := cloneStore(s.Data)
+	nextStore.Profiles[profileName] = prof
+	nextStore.ActiveProfile = profileName
+	if err := s.saveDataLocked(nextStore); err != nil {
+		s.mu.Unlock()
+		rollbackCredChanges(profileName, changes)
 		return profileName, err
+	}
+	s.Data = nextStore
+	s.ensureCredCacheLocked()
+	for k, v := range cacheUpdates {
+		s.credCache[k] = v
+	}
+	var removed []model.Device
+	if explicitName && len(oldDevices) > 0 {
+		removed = staleDevices(oldDevices, prof.Devices)
+		for _, d := range removed {
+			if ck := cacheKey(profileName, d); ck != "" {
+				delete(s.credCache, ck)
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	if credAvailable() {
+		for _, d := range removed {
+			credDelete(profileName, d)
+		}
 	}
 	return profileName, nil
 }
@@ -708,23 +1001,6 @@ func legacyCandidates(profilesPath string) []string {
 	return candidates
 }
 
-func migratePasswords(profileName string, devices []model.Device) []model.Device {
-	if !credAvailable() {
-		return devices
-	}
-	for i := range devices {
-		pw := devices[i].Password
-		if pw == "" {
-			continue
-		}
-		// Only clear the plaintext after the keychain write succeeded.
-		if credSet(profileName, devices[i], pw) {
-			devices[i].Password = ""
-		}
-	}
-	return devices
-}
-
 // deviceCredKey matches credentials.account's host key (IP, falling back to Name)
 // so renaming a device with the same IP never deletes its keychain entry.
 func deviceCredKey(d model.Device) string {
@@ -734,21 +1010,20 @@ func deviceCredKey(d model.Device) string {
 	return strings.TrimSpace(d.Name)
 }
 
-func purgeStaleDevices(profileName string, oldDevices, newDevices []model.Device) {
-	if !credAvailable() {
-		return
-	}
+func staleDevices(oldDevices, newDevices []model.Device) []model.Device {
 	keep := make(map[string]bool, len(newDevices))
 	for _, d := range newDevices {
 		if k := deviceCredKey(d); k != "" {
 			keep[k] = true
 		}
 	}
+	var removed []model.Device
 	for _, d := range oldDevices {
 		if k := deviceCredKey(d); k != "" && !keep[k] {
-			credDelete(profileName, d)
+			removed = append(removed, d)
 		}
 	}
+	return removed
 }
 
 func purgeKeyring(profileName string, devices []model.Device) {

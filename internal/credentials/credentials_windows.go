@@ -50,7 +50,7 @@ func hasUnsafeControl(s string) bool {
 }
 
 func platformSetPassword(account, password string) bool {
-	if hasUnsafeControl(Service) || hasUnsafeControl(account) {
+	if hasUnsafeControl(Service) || hasUnsafeControl(account) || strings.ContainsRune(password, '\x00') {
 		return false
 	}
 	target, err := syscall.UTF16PtrFromString(winTarget(account))
@@ -61,8 +61,8 @@ func platformSetPassword(account, password string) bool {
 	if err != nil {
 		return false
 	}
-	blob := syscall.StringToUTF16(password) // includes the trailing NUL
-	if len(blob) == 0 {
+	blob, err := syscall.UTF16FromString(password) // includes the trailing NUL
+	if err != nil || len(blob) == 0 {
 		return false
 	}
 	cred := credentialW{
