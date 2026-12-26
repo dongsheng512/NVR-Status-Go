@@ -136,8 +136,8 @@ func TestBundleCompletesWithInjectedTools(t *testing.T) {
 		}
 	}
 	load := func(path string) ([]string, error) {
-		if strings.HasPrefix(path, dest) {
-			// After rewriting, only relative/system references may remain.
+		if strings.Contains(path, ".bundle-tmp-") {
+			// After rewriting inside the staging dir, only relative/system references may remain.
 			return []string{"@loader_path/liba.dylib", "/usr/lib/libSystem.B.dylib"}, nil
 		}
 		if path == ffmpeg || path == ffprobe {
@@ -205,6 +205,52 @@ func TestBundleRejectsHalfRewrittenOutput(t *testing.T) {
 	}
 	if err := bundle(cfg); err == nil {
 		t.Fatal("bundle must refuse to ship an absolute leftover")
+	}
+}
+
+func TestBundlePreservesExistingDestOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(dest, "existing-sentinel")
+	if err := os.WriteFile(sentinel, []byte("keep-me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ffmpeg := filepath.Join(dir, "ffmpeg")
+	ffprobe := filepath.Join(dir, "ffprobe")
+	for _, p := range []string{ffmpeg, ffprobe} {
+		if err := os.WriteFile(p, []byte("fake"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := bundleConfig{
+		Dest:    dest,
+		FFmpeg:  ffmpeg,
+		FFprobe: ffprobe,
+		Load: func(string) ([]string, error) {
+			return []string{"/opt/homebrew/lib/leak.dylib"}, nil
+		},
+		RunTool:   func(string, ...string) error { return nil },
+		RunBinary: func(string, ...string) (string, error) { return "ok\n", nil },
+		Out:       io.Discard,
+	}
+	if err := bundle(cfg); err == nil {
+		t.Fatal("expected bundle failure")
+	}
+	got, err := os.ReadFile(sentinel)
+	if err != nil || string(got) != "keep-me" {
+		t.Fatalf("existing dest was wiped/corrupted: got=%q err=%v", string(got), err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".bundle-tmp-") {
+			t.Fatalf("leftover staging dir found: %s", e.Name())
+		}
 	}
 }
 

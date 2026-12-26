@@ -294,3 +294,176 @@ func TestWebhookRefusesRedirectAndLinkLocal(t *testing.T) {
 		t.Fatal("link-local metadata URL should be rejected")
 	}
 }
+
+func TestNewWebhookClientDefaultsAndUserAgent(t *testing.T) {
+	c := newWebhookClient()
+	defer c.CloseIdleConnections()
+
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T, want *http.Transport", c.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("webhook transport must disable Proxy env vars for SSRF safety")
+	}
+	if tr.TLSHandshakeTimeout <= 0 || tr.IdleConnTimeout <= 0 || !tr.ForceAttemptHTTP2 {
+		t.Fatalf("cloned defaults missing: tls=%v idle=%v http2=%v",
+			tr.TLSHandshakeTimeout, tr.IdleConnTimeout, tr.ForceAttemptHTTP2)
+	}
+
+	var gotUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	if status, err := postWebhookWith(srv.Client(), srv.URL, monitor.Snapshot{}, nil); err != nil || status != http.StatusOK {
+		t.Fatalf("status=%d err=%v", status, err)
+	}
+	if gotUA != webhookUserAgent {
+		t.Fatalf("User-Agent = %q, want %q", gotUA, webhookUserAgent)
+	}
+}
+
+func TestAgentRunReusesWebhookClient(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	a := quietAgent(monitor.New())
+	a.webhook = srv.URL
+	a.webhookClient = srv.Client()
+	initial := a.webhookClient
+	a.scan = func(context.Context) []model.Report { return []model.Report{{DeviceName: "NVR-A"}} }
+
+	if !a.scanOnce(context.Background()) || !a.scanOnce(context.Background()) {
+		t.Fatal("scanOnce should return true")
+	}
+	if a.webhookClient != initial {
+		t.Fatal("webhookClient was replaced instead of reused")
+	}
+	a.close()
+}
+
+func TestRetryDelayJitter(t *testing.T) {
+	if got := retryDelay(0); got != 0 {
+		t.Fatalf("retryDelay(0) = %v, want 0", got)
+	}
+	base := time.Second
+	for i := 0; i < 50; i++ {
+		d := retryDelay(base)
+		if d < base || d > base+base/4 {
+			t.Fatalf("retryDelay(%v) = %v out of [%v, %v]", base, d, base, base+base/4)
+		}
+	}
+}
+
+func TestParseArgsRejectsNonPositiveInterval(t *testing.T) {
+	for _, val := range []string{"0s", "-5m"} {
+		if _, err := parseArgs([]string{"--interval", val}); err == nil {
+			t.Errorf("parseArgs(--interval %s) should fail", val)
+		}
+	}
+}
+
+func TestTokenFromFlagOrEnv(t *testing.T) {
+	env := func(k string) string {
+		if k == "NVR_AGENT_TOKEN" {
+			return "env-secret"
+		}
+		return ""
+	}
+	if got := tokenFromFlagOrEnv("", false, env); got != "env-secret" {
+		t.Fatalf("got %q, want env-secret", got)
+	}
+	if got := tokenFromFlagOrEnv("flag-secret", true, env); got != "flag-secret" {
+		t.Fatalf("got %q, want flag-secret", got)
+	}
+	if got := tokenFromFlagOrEnv("   ", true, env); got != "   " {
+		t.Fatalf("explicit whitespace flag should be preserved for validation, got %q", got)
+	}
+	if got := tokenFromFlagOrEnv("", true, env); got != "" {
+		t.Fatalf("explicit empty --token should override env, got %q", got)
+	}
+}
+
+func TestRunDaemonServeErrCancelsScanImmediately(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	serveErr := make(chan error, 1)
+
+	done := make(chan int, 1)
+	go func() {
+		code := runDaemon(ctx, time.Hour, nil, serveErr, func(scanCtx context.Context) bool {
+			close(started)
+			<-scanCtx.Done()
+			close(cancelled)
+			return false
+		}, func() int { return 0 }, io.Discard, io.Discard)
+		done <- code
+	}()
+
+	<-started
+	serveErr <- io.ErrUnexpectedEOF
+
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("serveErr did not cancel running scan promptly")
+	}
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runDaemon did not return promptly after serveErr")
+	}
+}
+
+func TestRunDaemonWaitsIntervalAfterScanCompletes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	interval := 30 * time.Millisecond
+	scanDur := 25 * time.Millisecond
+	var end1, start2 time.Time
+	calls := 0
+	secondStarted := make(chan struct{})
+
+	done := make(chan int, 1)
+	go func() {
+		code := runDaemon(ctx, interval, nil, make(chan error), func(scanCtx context.Context) bool {
+			calls++
+			if calls == 1 {
+				time.Sleep(scanDur)
+				end1 = time.Now()
+				return true
+			}
+			if calls == 2 {
+				start2 = time.Now()
+				close(secondStarted)
+				cancel()
+			}
+			return true
+		}, func() int { return 143 }, io.Discard, io.Discard)
+		done <- code
+	}()
+
+	select {
+	case <-secondStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second scan never started")
+	}
+	if gap := start2.Sub(end1); gap < interval-5*time.Millisecond {
+		t.Fatalf("gap between scan end and next scan start = %v, want >= %v", gap, interval)
+	}
+	if code := <-done; code != 143 {
+		t.Fatalf("exit code = %d, want 143", code)
+	}
+}

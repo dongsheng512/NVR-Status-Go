@@ -240,3 +240,108 @@ func TestMetricsDeduplicatesDuplicateDriveNames(t *testing.T) {
 		t.Fatalf("second duplicate drive should be deduplicated as 未知#2:\n%s", out)
 	}
 }
+
+func TestMetricsDeduplicatesDuplicateDevicesAndDriveSuffixCollisions(t *testing.T) {
+	m := New()
+	m.Update([]model.Report{
+		{
+			DeviceName: "NVR-A", IP: "192.0.2.10",
+			Drives: []model.Drive{
+				{Name: "hdd1", Usage: "10.0%"},
+				{Name: "hdd1", Usage: "20.0%"},
+				{Name: "hdd1#2", Usage: "30.0%"},
+			},
+		},
+		{DeviceName: "NVR-A", IP: "192.0.2.10"},
+		{DeviceName: "NVR-A#2", IP: "192.0.2.10"},
+	}, time.Second)
+	out := m.Snapshot().Metrics()
+
+	seen := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if strings.HasPrefix(line, "#") || !strings.Contains(line, "{") {
+			continue
+		}
+		series, _, ok := strings.Cut(line, " ")
+		if !ok {
+			t.Fatalf("malformed metric line: %q", line)
+		}
+		if seen[series] {
+			t.Fatalf("duplicate Prometheus series %q in:\n%s", series, out)
+		}
+		seen[series] = true
+	}
+	for _, want := range []string{
+		`nvr_up{device="NVR-A",ip="192.0.2.10"} 1`,
+		`nvr_up{device="NVR-A#2",ip="192.0.2.10"} 1`,
+		`nvr_up{device="NVR-A#2#2",ip="192.0.2.10"} 1`,
+		`nvr_disk_usage_percent{device="NVR-A",ip="192.0.2.10",drive="hdd1"} 10.0`,
+		`nvr_disk_usage_percent{device="NVR-A",ip="192.0.2.10",drive="hdd1#2"} 20.0`,
+		`nvr_disk_usage_percent{device="NVR-A",ip="192.0.2.10",drive="hdd1#2#2"} 30.0`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %s in:\n%s", want, out)
+		}
+	}
+}
+
+func TestHealthzEmptyFailedArray(t *testing.T) {
+	m := New()
+	m.Update(sampleReports(), time.Second)
+	srv := httptest.NewServer(Handler(m))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), `"failed":[]`) {
+		t.Fatalf("expected empty failed array, got: %s", body)
+	}
+}
+
+func TestHEADEndpointsReturnHeadersWithoutBody(t *testing.T) {
+	m := New()
+	m.Update(sampleReports(), time.Second)
+	srv := httptest.NewServer(HandlerWith(m, Options{Token: "tok"}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		path string
+		ct   string
+	}{
+		{"/healthz", "application/json"},
+		{"/metrics", "text/plain"},
+		{"/api/reports", "application/json"},
+	} {
+		req, _ := http.NewRequest(http.MethodHead, srv.URL+tc.path, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("HEAD %s without token = %d, want 401", tc.path, resp.StatusCode)
+		}
+
+		req2, _ := http.NewRequest(http.MethodHead, srv.URL+tc.path, nil)
+		req2.Header.Set("Authorization", "Bearer tok")
+		resp2, err := http.DefaultClient.Do(req2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp2.Body)
+		resp2.Body.Close()
+		if resp2.StatusCode != http.StatusOK {
+			t.Fatalf("HEAD %s status = %d, want 200", tc.path, resp2.StatusCode)
+		}
+		if !strings.Contains(resp2.Header.Get("Content-Type"), tc.ct) {
+			t.Fatalf("HEAD %s Content-Type = %q, want %q", tc.path, resp2.Header.Get("Content-Type"), tc.ct)
+		}
+		if len(body) != 0 {
+			t.Fatalf("HEAD %s returned non-empty body (%d bytes)", tc.path, len(body))
+		}
+	}
+}

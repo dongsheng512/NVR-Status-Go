@@ -6,7 +6,8 @@
 GOMODCACHE ?=
 GOENV := $(if $(GOMODCACHE),GOMODCACHE=$(GOMODCACHE),)
 
-APP := build/darwin-arm64/NVR Status.app
+GOARCH := $(shell go env GOARCH)
+APP := build/darwin-$(GOARCH)/NVR Status.app
 
 # 发布构建：只出 GUI 与 Agent。cli 故意不在这里，cmd/nvr/release_test.go 会校验。
 build: gui agent
@@ -56,7 +57,7 @@ vet:
 	$(GOENV) CGO_ENABLED=0 go vet ./...
 
 fmt:
-	go fmt ./...
+	$(GOENV) go fmt ./...
 
 clean:
-	rm -rf build
+	rm -rf build bin/nvrtool

@@ -143,3 +143,35 @@ func TestRunSecretsWithoutProfileOnlyWarns(t *testing.T) {
 		t.Fatalf("runSecrets = %v, want nil (warning only)", err)
 	}
 }
+
+func TestLoadTrueValuesSkipsEmptyValidProfile(t *testing.T) {
+	dir := t.TempDir()
+	emptyProfile := filepath.Join(dir, "empty.json")
+	realProfile := filepath.Join(dir, "real.json")
+	if err := os.WriteFile(emptyProfile, []byte(`{"profiles":{"default":{"devices":[]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(realProfile, []byte(`{"profiles":{"prod":{"devices":[{"name":"真实NVR-X","ip":"10.2.3.4"}]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := loadTrueValues([]string{emptyProfile, realProfile})
+	if !got["真实NVR-X"] || !got["10.2.3.4"] {
+		t.Fatalf("expected fallback profile values, got %v", got)
+	}
+}
+
+func TestIsTextFileExtraExtensions(t *testing.T) {
+	for _, p := range []string{"a.xml", "b.csv", "c.env", "d.ps1", "e.bat", "f.nsi"} {
+		if !isTextFile(p) {
+			t.Errorf("isTextFile(%q) = false, want true", p)
+		}
+	}
+}
+
+func TestParseStagedPathsPreservesWhitespace(t *testing.T) {
+	raw := []byte(" leading.md\x00dir /notes.json\x00ignored.png\x00\x00")
+	got := parseStagedPaths(raw)
+	if len(got) != 2 || got[0] != " leading.md" || got[1] != "dir /notes.json" {
+		t.Fatalf("parseStagedPaths = %#v", got)
+	}
+}

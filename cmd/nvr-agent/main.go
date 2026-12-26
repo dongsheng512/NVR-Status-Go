@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	neturl "net/url"
@@ -81,6 +82,9 @@ func parseArgs(argv []string) (*agentArgs, error) {
 	if err := fs.Parse(argv); err != nil {
 		return nil, err
 	}
+	if a.interval <= 0 {
+		return nil, fmt.Errorf("巡检间隔必须大于 0（当前 %s）", a.interval)
+	}
 	a.set = map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { a.set[f.Name] = true })
 	return a, nil
@@ -124,15 +128,17 @@ func run(argv []string) int {
 			Quiet:           false,
 			DefaultSaveRoot: filepath.Join(config.AppDataDir(), "av_samples"),
 		}),
-		mon:     mon,
-		devices: devices,
-		opts:    opts,
-		name:    name,
-		webhook: a.webhook,
-		render:  a.once,
-		out:     os.Stdout,
-		errOut:  os.Stderr,
+		mon:           mon,
+		devices:       devices,
+		opts:          opts,
+		name:          name,
+		webhook:       a.webhook,
+		webhookClient: newWebhookClient(),
+		render:        a.once,
+		out:           os.Stdout,
+		errOut:        os.Stderr,
 	}
+	defer agent.close()
 
 	if a.once {
 		agent.scanOnce(ctx)
@@ -142,15 +148,13 @@ func run(argv []string) int {
 		return onceExitCode(mon.Snapshot().Reports)
 	}
 
-	token, err := resolveToken(os.Stdout, a.listen, a.token)
+	rawToken := tokenFromFlagOrEnv(a.token, a.set["token"], os.Getenv)
+	token, err := resolveToken(os.Stdout, a.listen, rawToken)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "监听地址无效:", err)
 		return 1
 	}
 
-	if a.interval <= 0 {
-		a.interval = 30 * time.Minute
-	}
 	ln, err := net.Listen("tcp", a.listen)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "HTTP 监听失败:", err)
@@ -172,42 +176,114 @@ func run(argv []string) int {
 		}
 	}()
 
-	agent.scanOnce(ctx)
-	ticker := time.NewTicker(a.interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = server.Shutdown(shutdown)
-			cancel()
-			fmt.Println("已停止")
-			return signalExit()
-		case err := <-serveErr:
-			fmt.Fprintln(os.Stderr, "HTTP 服务失败:", err)
-			return 1
-		case <-ticker.C:
-			agent.scanOnce(ctx)
+	return runDaemon(ctx, a.interval, server, serveErr, agent.scanOnce, signalExit, os.Stdout, os.Stderr)
+}
+
+func runDaemon(
+	ctx context.Context,
+	interval time.Duration,
+	server *http.Server,
+	serveErr <-chan error,
+	scanFn func(context.Context) bool,
+	signalExit func() int,
+	out io.Writer,
+	errOut io.Writer,
+) int {
+	scanCtx, cancelScan := context.WithCancel(ctx)
+	defer cancelScan()
+
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		if scanCtx.Err() != nil {
+			return
 		}
+		scanFn(scanCtx)
+		if scanCtx.Err() != nil {
+			return
+		}
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
+		for {
+			select {
+			case <-scanCtx.Done():
+				return
+			case <-timer.C:
+				if scanCtx.Err() != nil {
+					return
+				}
+				scanFn(scanCtx)
+				if scanCtx.Err() != nil {
+					return
+				}
+				timer.Reset(interval)
+			}
+		}
+	}()
+
+	var failed bool
+	select {
+	case <-ctx.Done():
+	case err := <-serveErr:
+		failed = true
+		fmt.Fprintln(errOut, "HTTP 服务失败:", err)
 	}
+	cancelScan()
+	<-scanDone
+	if server != nil {
+		shutdownServer(server, 5*time.Second)
+	}
+	if failed {
+		return 1
+	}
+	fmt.Fprintln(out, "已停止")
+	if signalExit != nil {
+		return signalExit()
+	}
+	return 0
+}
+
+func shutdownServer(server *http.Server, timeout time.Duration) {
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		_ = server.Close()
+	}
+}
+
+func tokenFromFlagOrEnv(flagVal string, flagSet bool, getenv func(string) string) string {
+	if flagSet || flagVal != "" {
+		return flagVal
+	}
+	if getenv == nil {
+		return ""
+	}
+	return getenv("NVR_AGENT_TOKEN")
 }
 
 // agentRun is one agent process worth of state, split out from main so the
 // round logic (metrics update, webhook ordering, cancellation) can be tested.
 type agentRun struct {
-	runner  *scan.Runner
-	mon     *monitor.Monitor
-	devices []model.Device
-	opts    model.ScanOptions
-	name    string
-	webhook string
-	render  bool
-	out     io.Writer
-	errOut  io.Writer
+	runner        *scan.Runner
+	mon           *monitor.Monitor
+	devices       []model.Device
+	opts          model.ScanOptions
+	name          string
+	webhook       string
+	webhookClient *http.Client
+	render        bool
+	out           io.Writer
+	errOut        io.Writer
 
 	// scan and notify are injection seams for tests; nil means the real thing.
 	scan   func(ctx context.Context) []model.Report
 	notify func(snap monitor.Snapshot)
+}
+
+func (a *agentRun) close() {
+	if a.webhookClient != nil {
+		a.webhookClient.CloseIdleConnections()
+	}
 }
 
 // scanOnce runs one inspection round. It returns false when ctx was cancelled,
@@ -261,7 +337,10 @@ func (a *agentRun) send(ctx context.Context, snap monitor.Snapshot) {
 		a.notify(snap)
 		return
 	}
-	status, err := postWebhookCtx(ctx, a.webhook, snap)
+	if a.webhookClient == nil {
+		a.webhookClient = newWebhookClient()
+	}
+	status, err := postWebhookWithContext(ctx, a.webhookClient, a.webhook, snap, webhookBackoff)
 	if err != nil {
 		fmt.Fprintln(a.errOut, "Webhook 失败:", err)
 		return
@@ -441,36 +520,39 @@ func isBlockedWebhookIP(ip net.IP) bool {
 	return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
 }
 
+const webhookUserAgent = "nvr-agent"
+
 func newWebhookClient() *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// Disable proxy env vars so webhook requests cannot bypass DialContext SSRF checks.
+	tr.Proxy = nil
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		for _, ipAddr := range ips {
+			if isBlockedWebhookIP(ipAddr.IP) {
+				return nil, fmt.Errorf("Webhook 目标解析到受限地址 %s", ipAddr.IP)
 			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, err
+		}
+		var lastErr error
+		for _, ipAddr := range ips {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if err == nil {
+				return conn, nil
 			}
-			for _, ipAddr := range ips {
-				if isBlockedWebhookIP(ipAddr.IP) {
-					return nil, fmt.Errorf("Webhook 目标解析到受限地址 %s", ipAddr.IP)
-				}
-			}
-			var lastErr error
-			for _, ipAddr := range ips {
-				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-			}
-			if lastErr != nil {
-				return nil, lastErr
-			}
-			return nil, fmt.Errorf("无法解析 Webhook 主机 %s", host)
-		},
+			lastErr = err
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("无法解析 Webhook 主机 %s", host)
 	}
 	return &http.Client{
 		Timeout:   10 * time.Second,
@@ -481,12 +563,22 @@ func newWebhookClient() *http.Client {
 	}
 }
 
+func retryDelay(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	jitter := time.Duration(mathrand.Int64N(int64(base/4) + 1))
+	return base + jitter
+}
+
 func postWebhook(url string, snap monitor.Snapshot) (int, error) {
 	return postWebhookCtx(context.Background(), url, snap)
 }
 
 func postWebhookCtx(ctx context.Context, url string, snap monitor.Snapshot) (int, error) {
-	return postWebhookWithContext(ctx, newWebhookClient(), url, snap, webhookBackoff)
+	client := newWebhookClient()
+	defer client.CloseIdleConnections()
+	return postWebhookWithContext(ctx, client, url, snap, webhookBackoff)
 }
 
 // postWebhookWith POSTs the payload, retrying on transport errors and on
@@ -511,7 +603,7 @@ func postWebhookWithContext(ctx context.Context, client *http.Client, url string
 	var lastErr error
 	for attempt := 0; attempt <= len(backoff); attempt++ {
 		if attempt > 0 {
-			timer := time.NewTimer(backoff[attempt-1])
+			timer := time.NewTimer(retryDelay(backoff[attempt-1]))
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -550,6 +642,7 @@ func postOnce(ctx context.Context, client *http.Client, url string, body []byte)
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", webhookUserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err

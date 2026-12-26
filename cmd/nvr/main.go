@@ -60,6 +60,7 @@ type cliArgs struct {
 	configPath string
 	profile    string
 	showVer    bool
+	set        map[string]bool
 }
 
 func parseArgs(argv []string) (*cliArgs, error) {
@@ -75,6 +76,8 @@ func parseArgs(argv []string) (*cliArgs, error) {
 	if err := fs.Parse(argv); err != nil {
 		return nil, err
 	}
+	a.set = map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { a.set[f.Name] = true })
 	if rest := fs.Args(); len(rest) > 0 {
 		if hasLeadingSelector || len(rest) > 1 {
 			return nil, fmt.Errorf("多余的位置参数: %s", strings.Join(rest, " "))
@@ -136,9 +139,8 @@ func run(argv []string) int {
 		return 0
 	}
 
-	opts := buildOptions(a, os.Stderr)
-
 	var devices []model.Device
+	baseOpts := model.DefaultScanOptions()
 	if a.ip != "" || a.password != "" {
 		if a.ip == "" || a.password == "" {
 			fmt.Fprintln(os.Stderr, "单机模式需要 -i/--ip 与 -w/--password；多设备请使用 ./nvr")
@@ -146,12 +148,14 @@ func run(argv []string) int {
 		}
 		devices = []model.Device{{IP: a.ip, Port: a.port, Username: a.username, Password: a.password, SSL: a.ssl}}
 	} else {
-		devices, err = loadDevices(a)
+		devices, baseOpts, err = loadDevicesWithOptions(a)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "读取配置失败: %v\n", err)
 			return 1
 		}
 	}
+
+	opts := buildOptionsFrom(a, baseOpts, os.Stderr)
 
 	selected, err := selectDevices(devices, a.selector)
 	if err != nil {
@@ -187,26 +191,67 @@ func run(argv []string) int {
 // to w (stderr in the real CLI) so redirecting the report to a file does not
 // swallow them.
 func buildOptions(a *cliArgs, w io.Writer) model.ScanOptions {
-	deep := a.deepAV || a.avSave
+	return buildOptionsFrom(a, model.DefaultScanOptions(), w)
+}
 
-	opts := model.DefaultScanOptions()
-	opts.Lookback = a.lookback
-	opts.NoSearch = a.noSearch
-	opts.Workers = a.workers
-	opts.DeviceWorkers = a.deviceWorkers
-	opts.DeepAVCheck = deep
-	opts.AVSeconds = a.avSeconds
-	opts.AVWorkers = a.avWorkers
-	opts.AVLimit = a.avLimit
-	opts.SilenceDB = a.silenceDB
-	opts.BusyStart = a.busyStart
-	opts.BusyEnd = a.busyEnd
-	opts.BusyDaysAgo = a.busyDaysAgo
-	opts.AVSave = a.avSave
-	opts.AVSaveRoot = a.avSaveRoot
+func buildOptionsFrom(a *cliArgs, base model.ScanOptions, w io.Writer) model.ScanOptions {
+	opts := base
+	has := func(name string) bool {
+		return a.set == nil || a.set[name]
+	}
+	if has("lookback") {
+		opts.Lookback = a.lookback
+	}
+	if has("no-search") {
+		opts.NoSearch = a.noSearch
+	}
+	if has("workers") {
+		opts.Workers = a.workers
+	}
+	if has("device-workers") {
+		opts.DeviceWorkers = a.deviceWorkers
+	}
+	if has("deep-av-check") {
+		opts.DeepAVCheck = a.deepAV
+	}
+	if has("av-seconds") {
+		opts.AVSeconds = a.avSeconds
+	}
+	if has("av-workers") {
+		opts.AVWorkers = a.avWorkers
+	}
+	if has("av-limit") {
+		opts.AVLimit = a.avLimit
+	}
+	if has("silence-db") {
+		opts.SilenceDB = a.silenceDB
+	}
+	if has("busy-start") {
+		opts.BusyStart = a.busyStart
+	}
+	if has("busy-end") {
+		opts.BusyEnd = a.busyEnd
+	}
+	if has("busy-days-ago") {
+		opts.BusyDaysAgo = a.busyDaysAgo
+	}
+	if has("av-save") {
+		opts.AVSave = a.avSave
+	}
+	if has("av-save-root") {
+		opts.AVSaveRoot = a.avSaveRoot
+	}
+	// Saving clips implies deep AV check; conversely, explicitly passing
+	// --deep-av-check=false without --av-save disables profile-inherited AVSave.
+	if a.set != nil && a.set["deep-av-check"] && !a.deepAV && !a.set["av-save"] {
+		opts.AVSave = false
+	}
+	if opts.AVSave {
+		opts.DeepAVCheck = true
+	}
 
-	if a.avChannels != "" {
-		if !deep {
+	if has("av-channels") && a.avChannels != "" {
+		if !opts.DeepAVCheck {
 			fmt.Fprintln(w, "警告: --av-channels 已忽略: 未启用深度抽检(需 --deep-av-check 或 --av-save)")
 		} else if channels, err := util.ParseChannelList(a.avChannels); err != nil {
 			fmt.Fprintf(w, "警告: 抽检通道过滤无效(%v)，改为抽检全部候选通道\n", err)
@@ -214,10 +259,10 @@ func buildOptions(a *cliArgs, w io.Writer) model.ScanOptions {
 			opts.AVChannels = channels
 		}
 	}
-	if a.avAt != "" {
-		if !deep {
+	if has("av-at") && a.avAt != "" {
+		if !opts.DeepAVCheck {
 			fmt.Fprintln(w, "警告: --av-at 已忽略: 未启用深度抽检(需 --deep-av-check 或 --av-save)")
-		} else if instants, err := util.ParseInstantList(a.avAt, a.busyDaysAgo, nowFunc()); err != nil {
+		} else if instants, err := util.ParseInstantList(a.avAt, opts.BusyDaysAgo, nowFunc()); err != nil {
 			fmt.Fprintf(w, "警告: 定点抽检时刻无效(%v)，改为繁忙时段逻辑选点\n", err)
 		} else {
 			opts.AVAt = instants
@@ -249,26 +294,31 @@ func exitCode(reports []model.Report) int {
 }
 
 func loadDevices(a *cliArgs) ([]model.Device, error) {
+	devices, _, err := loadDevicesWithOptions(a)
+	return devices, err
+}
+
+func loadDevicesWithOptions(a *cliArgs) ([]model.Device, model.ScanOptions, error) {
 	if a.configPath != "" {
 		data, err := os.ReadFile(a.configPath)
 		if err != nil {
-			return nil, err
+			return nil, model.DefaultScanOptions(), err
 		}
 		var legacy struct {
 			Devices []model.Device `json:"devices"`
 			Default int            `json:"default"`
 		}
 		if err := json.Unmarshal(data, &legacy); err != nil {
-			return nil, err
+			return nil, model.DefaultScanOptions(), err
 		}
 		if len(legacy.Devices) == 0 {
-			return nil, fmt.Errorf("%s 中没有 devices", a.configPath)
+			return nil, model.DefaultScanOptions(), fmt.Errorf("%s 中没有 devices", a.configPath)
 		}
-		return legacy.Devices, nil
+		return legacy.Devices, model.DefaultScanOptions(), nil
 	}
 	st := config.New("")
 	if err := st.LoadErr(); err != nil {
-		return nil, err
+		return nil, model.DefaultScanOptions(), err
 	}
 	name := a.profile
 	if name == "" {
@@ -282,17 +332,21 @@ func loadDevices(a *cliArgs) ([]model.Device, error) {
 			}
 		}
 		if !found {
-			return nil, fmt.Errorf("档案 %q 不存在", name)
+			return nil, model.DefaultScanOptions(), fmt.Errorf("档案 %q 不存在", name)
 		}
+	}
+	prof, err := st.GetProfile(name)
+	if err != nil {
+		return nil, model.DefaultScanOptions(), err
 	}
 	devices, err := st.ResolveDevices(name)
 	if err != nil {
-		return nil, err
+		return nil, model.DefaultScanOptions(), err
 	}
 	if len(devices) == 0 {
-		return nil, fmt.Errorf("档案 %q 中没有设备", name)
+		return nil, model.DefaultScanOptions(), fmt.Errorf("档案 %q 中没有设备", name)
 	}
-	return devices, nil
+	return devices, prof.ScanOptions, nil
 }
 
 func selectDevices(devices []model.Device, selector string) ([]model.Device, error) {

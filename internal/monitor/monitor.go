@@ -64,6 +64,8 @@ func (s Snapshot) Healthy() bool {
 
 // Metrics renders the latest scan in Prometheus text exposition format.
 func (s Snapshot) Metrics() string {
+	deviceLabels := dedupeDeviceLabels(s.Reports)
+
 	var b strings.Builder
 	b.WriteString("# HELP nvr_scan_timestamp_seconds Unix time of the latest scan.\n")
 	b.WriteString("# TYPE nvr_scan_timestamp_seconds gauge\n")
@@ -77,69 +79,65 @@ func (s Snapshot) Metrics() string {
 	fmt.Fprintf(&b, "nvr_scan_duration_seconds %.3f\n", s.Duration)
 	b.WriteString("# HELP nvr_up Whether the device responded (1) or failed (0).\n")
 	b.WriteString("# TYPE nvr_up gauge\n")
-	for _, r := range s.Reports {
+	for i, r := range s.Reports {
 		up := 1
 		if r.Error != "" {
 			up = 0
 		}
-		fmt.Fprintf(&b, "nvr_up{device=%s,ip=%s} %d\n", label(r.DeviceName), label(r.IP), up)
+		fmt.Fprintf(&b, "nvr_up{device=%s,ip=%s} %d\n", deviceLabels[i], label(r.IP), up)
 	}
 	b.WriteString("# HELP nvr_health_status Device health verdict as a one-hot gauge.\n")
 	b.WriteString("# TYPE nvr_health_status gauge\n")
-	for _, r := range s.Reports {
+	for i, r := range s.Reports {
 		status := r.Health.Status
 		if status == "" {
 			status = "未知"
 		}
 		fmt.Fprintf(&b, "nvr_health_status{device=%s,ip=%s,status=%s} 1\n",
-			label(r.DeviceName), label(r.IP), label(status))
+			deviceLabels[i], label(r.IP), label(status))
 	}
 	b.WriteString("# HELP nvr_cameras_total Configured camera channels.\n")
 	b.WriteString("# TYPE nvr_cameras_total gauge\n")
-	for _, r := range s.Reports {
+	for i, r := range s.Reports {
 		fmt.Fprintf(&b, "nvr_cameras_total{device=%s,ip=%s} %d\n",
-			label(r.DeviceName), label(r.IP), r.Health.Stats.CameraTotal)
+			deviceLabels[i], label(r.IP), r.Health.Stats.CameraTotal)
 	}
 	b.WriteString("# HELP nvr_cameras_online Camera channels online.\n")
 	b.WriteString("# TYPE nvr_cameras_online gauge\n")
-	for _, r := range s.Reports {
+	for i, r := range s.Reports {
 		fmt.Fprintf(&b, "nvr_cameras_online{device=%s,ip=%s} %d\n",
-			label(r.DeviceName), label(r.IP), r.Health.Stats.Online)
+			deviceLabels[i], label(r.IP), r.Health.Stats.Online)
 	}
 	b.WriteString("# HELP nvr_channels_total Recording channels.\n")
 	b.WriteString("# TYPE nvr_channels_total gauge\n")
-	for _, r := range s.Reports {
+	for i, r := range s.Reports {
 		fmt.Fprintf(&b, "nvr_channels_total{device=%s,ip=%s} %d\n",
-			label(r.DeviceName), label(r.IP), r.Health.Stats.ChannelTotal)
+			deviceLabels[i], label(r.IP), r.Health.Stats.ChannelTotal)
 	}
 	b.WriteString("# HELP nvr_disk_usage_percent Disk usage by drive.\n")
 	b.WriteString("# TYPE nvr_disk_usage_percent gauge\n")
 	var unknown strings.Builder
-	for _, r := range s.Reports {
-		seenDrives := make(map[string]int, len(r.Drives))
+	for i, r := range s.Reports {
+		usedDrives := make(map[string]bool, len(r.Drives))
 		for _, d := range r.Drives {
-			driveName := d.Name
-			seenDrives[driveName]++
-			if seenDrives[driveName] > 1 {
-				driveName = fmt.Sprintf("%s#%d", driveName, seenDrives[driveName])
-			}
+			driveLabel := uniqueLabel(usedDrives, d.Name)
 			pct, ok := util.ParsePercent(d.Usage)
 			if !ok {
 				// Never report an unparsable usage as 0%: that reads as "empty
 				// disk". Expose it as an explicit unknown instead.
 				fmt.Fprintf(&unknown, "nvr_disk_usage_unknown{device=%s,ip=%s,drive=%s} 1\n",
-					label(r.DeviceName), label(r.IP), label(driveName))
+					deviceLabels[i], label(r.IP), driveLabel)
 				continue
 			}
 			fmt.Fprintf(&b, "nvr_disk_usage_percent{device=%s,ip=%s,drive=%s} %.1f\n",
-				label(r.DeviceName), label(r.IP), label(driveName), pct)
+				deviceLabels[i], label(r.IP), driveLabel, pct)
 		}
 	}
 	b.WriteString("# HELP nvr_audio_probe_warnings Audio probe warnings.\n")
 	b.WriteString("# TYPE nvr_audio_probe_warnings gauge\n")
-	for _, r := range s.Reports {
+	for i, r := range s.Reports {
 		fmt.Fprintf(&b, "nvr_audio_probe_warnings{device=%s,ip=%s} %d\n",
-			label(r.DeviceName), label(r.IP), r.Health.Stats.AudioProbeWarn)
+			deviceLabels[i], label(r.IP), r.Health.Stats.AudioProbeWarn)
 	}
 	if unknown.Len() > 0 {
 		b.WriteString("# HELP nvr_disk_usage_unknown Drives whose usage string could not be parsed.\n")
@@ -147,6 +145,48 @@ func (s Snapshot) Metrics() string {
 		b.WriteString(unknown.String())
 	}
 	return b.String()
+}
+
+// dedupeDeviceLabels returns Prometheus-escaped device labels unique per IP.
+func dedupeDeviceLabels(reports []model.Report) []string {
+	out := make([]string, len(reports))
+	used := make(map[string]bool, len(reports))
+	for i, r := range reports {
+		ipLabel := label(r.IP)
+		cand := label(r.DeviceName)
+		key := cand + "\x00" + ipLabel
+		if !used[key] {
+			used[key] = true
+			out[i] = cand
+			continue
+		}
+		for n := 2; ; n++ {
+			cand = label(fmt.Sprintf("%s#%d", r.DeviceName, n))
+			key = cand + "\x00" + ipLabel
+			if !used[key] {
+				used[key] = true
+				out[i] = cand
+				break
+			}
+		}
+	}
+	return out
+}
+
+// uniqueLabel returns a Prometheus-escaped label value not yet present in used.
+func uniqueLabel(used map[string]bool, base string) string {
+	cand := label(base)
+	if !used[cand] {
+		used[cand] = true
+		return cand
+	}
+	for n := 2; ; n++ {
+		cand = label(fmt.Sprintf("%s#%d", base, n))
+		if !used[cand] {
+			used[cand] = true
+			return cand
+		}
+	}
 }
 
 // label renders a Prometheus label value. %q is not equivalent: the exposition

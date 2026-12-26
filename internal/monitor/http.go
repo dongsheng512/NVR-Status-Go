@@ -38,7 +38,11 @@ func HandlerWith(m *Monitor, opt Options) http.Handler {
 			code = http.StatusServiceUnavailable
 			status = "degraded"
 		}
-		var failed []string
+		if r.Method == http.MethodHead {
+			w.WriteHeader(code)
+			return
+		}
+		failed := make([]string, 0)
 		for _, rep := range s.Reports {
 			if rep.Error != "" || rep.Health.Status == "严重" {
 				name := rep.DeviceName
@@ -64,6 +68,10 @@ func HandlerWith(m *Monitor, opt Options) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		_, _ = w.Write([]byte(m.Snapshot().Metrics()))
 	}))
 	mux.HandleFunc("/api/reports", guard(opt.Token, func(w http.ResponseWriter, r *http.Request) {
@@ -73,6 +81,10 @@ func HandlerWith(m *Monitor, opt Options) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(m.Snapshot())
 	}))
 	return mux

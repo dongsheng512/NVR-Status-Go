@@ -316,25 +316,34 @@ func bundle(cfg bundleConfig) error {
 		return nil
 	}
 
-	if err := os.RemoveAll(cfg.Dest); err != nil {
+	parent := filepath.Dir(cfg.Dest)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(cfg.Dest, 0o755); err != nil {
+	stage, err := os.MkdirTemp(parent, ".bundle-tmp-*")
+	if err != nil {
 		return err
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(stage)
+		}
+	}()
+
 	for name, src := range files {
-		if err := copyFile(src, filepath.Join(cfg.Dest, name)); err != nil {
+		if err := copyFile(src, filepath.Join(stage, name)); err != nil {
 			return err
 		}
 	}
 	for name, src := range map[string]string{"ffmpeg": cfg.FFmpeg, "ffprobe": cfg.FFprobe} {
-		if err := copyFile(src, filepath.Join(cfg.Dest, name)); err != nil {
+		if err := copyFile(src, filepath.Join(stage, name)); err != nil {
 			return err
 		}
 	}
 
 	for name := range files {
-		target := filepath.Join(cfg.Dest, name)
+		target := filepath.Join(stage, name)
 		// Homebrew dylibs are often 0444; make the bundle copy writable so
 		// install_name_tool can rewrite its load commands.
 		if err := os.Chmod(target, 0o644); err != nil {
@@ -351,7 +360,7 @@ func bundle(cfg bundleConfig) error {
 		}
 	}
 	for _, name := range []string{"ffmpeg", "ffprobe"} {
-		target := filepath.Join(cfg.Dest, name)
+		target := filepath.Join(stage, name)
 		if err := os.Chmod(target, 0o755); err != nil {
 			return err
 		}
@@ -364,13 +373,14 @@ func bundle(cfg bundleConfig) error {
 	}
 
 	// A half-rewritten bundle only breaks on a machine without Homebrew, which
-	// is exactly where nobody tests. Verify here instead.
-	entries, err := os.ReadDir(cfg.Dest)
+	// is exactly where nobody tests. Verify inside the staging dir before
+	// swapping it into cfg.Dest.
+	entries, err := os.ReadDir(stage)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
-		left, err := absoluteLeftovers(filepath.Join(cfg.Dest, e.Name()), cfg.Load)
+		left, err := absoluteLeftovers(filepath.Join(stage, e.Name()), cfg.Load)
 		if err != nil {
 			return fmt.Errorf("verify %s: %w", e.Name(), err)
 		}
@@ -379,13 +389,34 @@ func bundle(cfg bundleConfig) error {
 		}
 	}
 	for _, name := range []string{"ffmpeg", "ffprobe"} {
-		out, err := cfg.RunBinary(filepath.Join(cfg.Dest, name), "-version")
+		out, err := cfg.RunBinary(filepath.Join(stage, name), "-version")
 		if err != nil {
 			return fmt.Errorf("%s does not run from the bundle: %w: %s", name, err, out)
 		}
 		first := strings.SplitN(out, "\n", 2)[0]
 		fmt.Fprintf(cfg.Out, "ok  %s: %s\n", name, first)
 	}
+
+	// Atomically swap staging dir into cfg.Dest without leaving cfg.Dest empty on error.
+	backup := stage + ".old"
+	hadDest := false
+	if _, err := os.Stat(cfg.Dest); err == nil {
+		hadDest = true
+		if err := os.Rename(cfg.Dest, backup); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(stage, cfg.Dest); err != nil {
+		if hadDest {
+			_ = os.Rename(backup, cfg.Dest)
+		}
+		return err
+	}
+	committed = true
+	if hadDest {
+		_ = os.RemoveAll(backup)
+	}
+
 	var size int64
 	for _, e := range entries {
 		if st, err := e.Info(); err == nil {

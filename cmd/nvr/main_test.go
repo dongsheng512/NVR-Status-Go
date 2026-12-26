@@ -242,3 +242,71 @@ func TestParseArgsTrailingSelector(t *testing.T) {
 		t.Fatal("duplicate positional selector should fail")
 	}
 }
+
+func TestBuildOptionsFromInheritsProfileAndOverridesExplicitFlags(t *testing.T) {
+	base := model.DefaultScanOptions()
+	base.Lookback = 180
+	base.NoSearch = true
+	base.DeepAVCheck = true
+	base.AVSave = true
+	base.BusyStart = 9
+	base.BusyEnd = 17
+	base.SilenceDB = -62
+
+	// Unspecified flags preserve profile values; --av-channels works because profile enabled deep check.
+	a, err := parseArgs([]string{"--av-channels", "1,2", "--workers", "4"})
+	if err != nil {
+		t.Fatalf("parseArgs: %v", err)
+	}
+	var warnings strings.Builder
+	got := buildOptionsFrom(a, base, &warnings)
+	if warnings.Len() > 0 {
+		t.Fatalf("unexpected warnings: %s", warnings.String())
+	}
+	if got.Lookback != 180 || !got.NoSearch || !got.DeepAVCheck || !got.AVSave ||
+		got.BusyStart != 9 || got.BusyEnd != 17 || got.SilenceDB != -62 {
+		t.Fatalf("profile options not inherited: %+v", got)
+	}
+	if got.Workers != 4 || len(got.AVChannels) != 2 {
+		t.Fatalf("explicit flags not applied: workers=%d channels=%v", got.Workers, got.AVChannels)
+	}
+
+	// Explicit --deep-av-check=false disables deep check even if profile had AVSave=true.
+	a2, err := parseArgs([]string{"--deep-av-check=false"})
+	if err != nil {
+		t.Fatalf("parseArgs: %v", err)
+	}
+	got2 := buildOptionsFrom(a2, base, &warnings)
+	if got2.DeepAVCheck || got2.AVSave {
+		t.Fatalf("explicit --deep-av-check=false should disable deep/save: %+v", got2)
+	}
+}
+
+func TestLoadDevicesWithOptionsReadsProfileScanOptions(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NVRSTATUS_DATA_DIR", dir)
+	raw := `{
+  "version": 1,
+  "active_profile": "prod",
+  "profiles": {
+    "prod": {
+      "name": "prod",
+      "devices": [{"name":"NVR-A","ip":"192.0.2.10","port":80,"username":"admin","password":""}],
+      "scan_options": {"lookback": 120, "busy_start": 8, "busy_end": 19, "deep_av_check": true, "silence_db": -50}
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dir, "profiles.json"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	devices, opts, err := loadDevicesWithOptions(&cliArgs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices) != 1 || devices[0].IP != "192.0.2.10" {
+		t.Fatalf("devices = %+v", devices)
+	}
+	if opts.Lookback != 120 || opts.BusyStart != 8 || opts.BusyEnd != 19 || !opts.DeepAVCheck || opts.SilenceDB != -50 {
+		t.Fatalf("opts = %+v", opts)
+	}
+}

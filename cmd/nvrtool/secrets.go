@@ -21,7 +21,8 @@ var textExt = map[string]bool{
 	".go": true, ".md": true, ".json": true, ".txt": true, ".yml": true,
 	".yaml": true, ".toml": true, ".cfg": true, ".ini": true, ".py": true,
 	".sh": true, ".html": true, ".css": true, ".js": true, ".ts": true,
-	".plist": true,
+	".plist": true, ".xml": true, ".csv": true, ".env": true, ".ps1": true,
+	".bat": true, ".nsi": true,
 }
 
 var skipParts = map[string]bool{
@@ -153,7 +154,9 @@ func loadTrueValues(paths []string) map[string]bool {
 				out[v] = true
 			}
 		}
-		return out
+		if len(out) > 0 {
+			return out
+		}
 	}
 	return map[string]bool{}
 }
@@ -220,14 +223,17 @@ func stagedTextFiles() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseStagedPaths(out), nil
+}
+
+func parseStagedPaths(out []byte) []string {
 	var files []string
 	for _, entry := range strings.Split(string(out), "\x00") {
-		entry = strings.TrimSpace(entry)
 		if entry != "" && isTextFile(entry) {
 			files = append(files, entry)
 		}
 	}
-	return files, nil
+	return files
 }
 
 func readStagedLines(path string) ([]string, error) {
